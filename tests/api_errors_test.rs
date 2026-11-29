@@ -1,16 +1,12 @@
-
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
 };
-use forgerust::{
-    app_state::AppState,
-    server::router::create_router,
-};
+use forgerust::{app_state::AppState, config::AuthSettings, server::router::create_router};
 use serde_json::Value;
+use sqlx::mysql::MySqlPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
-use sqlx::mysql::MySqlPoolOptions;
 /// Tạo application state dành cho integration test.
 /// Create an application state for integration tests.
 fn create_test_state() -> AppState {
@@ -18,7 +14,16 @@ fn create_test_state() -> AppState {
         .connect_lazy("mysql://test:test@127.0.0.1:3306/forgerust")
         .expect("Failed to create lazy MySQL pool");
 
-    AppState::new(pool)
+    AppState::new(
+        pool,
+        AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        },
+    )
 }
 /// Gửi HTTP request vào Router và đọc JSON response.
 /// Send an HTTP request to the Router and read its JSON response.
@@ -30,10 +35,7 @@ async fn request_json(path: &str) -> (StatusCode, HeaderMap, Value) {
         .body(Body::empty())
         .expect("Failed to build HTTP request");
 
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("HTTP request failed");
+    let response = app.oneshot(request).await.expect("HTTP request failed");
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -42,8 +44,7 @@ async fn request_json(path: &str) -> (StatusCode, HeaderMap, Value) {
         .await
         .expect("Failed to read response body");
 
-    let json: Value =
-        serde_json::from_slice(&body).expect("Response body is not valid JSON");
+    let json: Value = serde_json::from_slice(&body).expect("Response body is not valid JSON");
 
     (status, headers, json)
 }
@@ -75,10 +76,12 @@ async fn test_health_endpoint_returns_200() {
 
     assert_eq!(status, StatusCode::OK);
 
-    assert!(headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("application/json")));
+    assert!(
+        headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("application/json"))
+    );
 
     get_request_id(&headers);
 }
@@ -109,8 +112,7 @@ async fn test_internal_error_hides_sensitive_information() {
     // Kiểm tra lỗi 500 không tiết lộ thông tin nội bộ.
     // Verify that a 500 error does not expose internal information.
 
-    let (status, headers, body) =
-        request_json("/api/debug/internal-error").await;
+    let (status, headers, body) = request_json("/api/debug/internal-error").await;
 
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 

@@ -1,13 +1,10 @@
 use axum::{
+    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 
-use super::{
-    error_code::ErrorCode,
-    error_response::ErrorResponse,
-};
+use super::{error_code::ErrorCode, error_response::ErrorResponse};
 
 /// Các loại lỗi dùng chung trong ứng dụng.
 /// Shared application error types.
@@ -25,8 +22,8 @@ pub enum AppError {
 }
 
 impl AppError {
-   /// Chuyển loại lỗi thành HTTP status code.
-   /// Convert an application error into an HTTP status code.
+    /// Chuyển loại lỗi thành HTTP status code.
+    /// Convert an application error into an HTTP status code.
     fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -34,9 +31,7 @@ impl AppError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::InternalServerError(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::InternalServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -49,9 +44,7 @@ impl AppError {
             Self::Forbidden => ErrorCode::Forbidden,
             Self::NotFound => ErrorCode::NotFound,
             Self::Conflict(_) => ErrorCode::Conflict,
-            Self::InternalServerError(_) => {
-                ErrorCode::InternalServerError
-            }
+            Self::InternalServerError(_) => ErrorCode::InternalServerError,
         }
     }
 
@@ -61,23 +54,15 @@ impl AppError {
         match self {
             Self::BadRequest(message) => message.clone(),
 
-            Self::Unauthorized => {
-                "Authentication is required".to_string()
-            }
+            Self::Unauthorized => "Authentication is required".to_string(),
 
-            Self::Forbidden => {
-                "Access is forbidden".to_string()
-            }
+            Self::Forbidden => "Access is forbidden".to_string(),
 
-            Self::NotFound => {
-                "Resource not found".to_string()
-            }
+            Self::NotFound => "Resource not found".to_string(),
 
             Self::Conflict(message) => message.clone(),
 
-            Self::InternalServerError(_) => {
-                "An internal server error occurred".to_string()
-            }
+            Self::InternalServerError(_) => "An internal server error occurred".to_string(),
         }
     }
 }
@@ -97,10 +82,7 @@ impl IntoResponse for AppError {
 
         let status = self.status_code();
 
-        let body = ErrorResponse::new(
-            self.error_code(),
-            self.public_message(),
-        );
+        let body = ErrorResponse::new(self.error_code(), self.public_message());
 
         (status, Json(body)).into_response()
     }
@@ -123,8 +105,7 @@ mod tests {
     #[test]
     fn test_error_status_mapping() {
         assert_eq!(
-            AppError::BadRequest("Invalid input".to_string())
-                .status_code(),
+            AppError::BadRequest("Invalid input".to_string()).status_code(),
             StatusCode::BAD_REQUEST
         );
 
@@ -133,25 +114,17 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        assert_eq!(
-            AppError::Forbidden.status_code(),
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(AppError::Forbidden.status_code(), StatusCode::FORBIDDEN);
+
+        assert_eq!(AppError::NotFound.status_code(), StatusCode::NOT_FOUND);
 
         assert_eq!(
-            AppError::NotFound.status_code(),
-            StatusCode::NOT_FOUND
-        );
-
-        assert_eq!(
-            AppError::Conflict("Conflict".to_string())
-                .status_code(),
+            AppError::Conflict("Conflict".to_string()).status_code(),
             StatusCode::CONFLICT
         );
 
         assert_eq!(
-            AppError::InternalServerError("Database failed".to_string())
-                .status_code(),
+            AppError::InternalServerError("Database failed".to_string()).status_code(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
@@ -160,13 +133,8 @@ mod tests {
     /// Ensure internal error details are never exposed to clients.
     #[test]
     fn test_internal_error_message_is_hidden() {
-        let error = AppError::InternalServerError(
-            "Database password is incorrect".to_string()
-        );
+        let error = AppError::InternalServerError("Database password is incorrect".to_string());
 
-        assert_eq!(
-            error.public_message(),
-            "An internal server error occurred"
-        );
+        assert_eq!(error.public_message(), "An internal server error occurred");
     }
 }

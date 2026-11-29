@@ -4,8 +4,8 @@
 pub mod dto;
 pub mod handler;
 
-use axum::{routing::get, Router};
 use crate::app_state::AppState;
+use axum::{Router, routing::get};
 
 // Create health routes.
 // Khởi tạo các route kiểm tra sức khỏe hệ thống.
@@ -15,5 +15,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/health/live", get(handler::live))
         .route("/api/health/ready", get(handler::ready))
         .route("/api/debug/error", get(handler::error_test))
-        .route("/api/debug/internal-error", get(handler::internal_error_test))              
+        .route(
+            "/api/debug/internal-error",
+            get(handler::internal_error_test),
+        )
 }

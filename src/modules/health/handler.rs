@@ -1,15 +1,8 @@
-
-use axum::{
-    extract::State,
-    http::StatusCode,
-    Json,
-};
+use axum::{Json, extract::State, http::StatusCode};
 
 use super::dto::HealthResponse;
 use crate::{
-    app_state::AppState,
-    infrastructure::database::health::check_database,
-    shared::error::AppError,
+    app_state::AppState, infrastructure::database::health::check_database, shared::error::AppError,
 };
 
 /// Kiểm tra tiến trình backend còn hoạt động hay không.
@@ -20,14 +13,9 @@ pub async fn live() -> Json<HealthResponse> {
 
 /// Kiểm tra backend và MariaDB đã sẵn sàng phục vụ request hay chưa.
 /// Check whether the backend and MariaDB are ready to serve requests.
-pub async fn ready(
-    State(state): State<AppState>,
-) -> (StatusCode, Json<HealthResponse>) {
+pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     match check_database(&state.db).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(HealthResponse::ready()),
-        ),
+        Ok(()) => (StatusCode::OK, Json(HealthResponse::ready())),
         Err(error) => {
             // Ghi log lỗi database nhưng không tiết lộ chi tiết nội bộ cho client.
             // Log database errors without exposing internal details to clients.
@@ -63,4 +51,3 @@ pub async fn internal_error_test() -> Result<Json<HealthResponse>, AppError> {
         "Test database connection failure".to_string(),
     ))
 }
-

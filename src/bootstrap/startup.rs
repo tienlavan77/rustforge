@@ -1,46 +1,37 @@
-
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::oneshot,
+    time::{Duration, timeout},
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
     app_state::AppState,
     config::Settings,
-    infrastructure::database::{
-        create_pool,
-        health::check_database,
-        migration::run_migrations,
-    },
+    infrastructure::database::{create_pool, health::check_database},
     server::router::create_router,
 };
 
-/// Khởi tạo cấu hình, database, logging và HTTP server.
-/// Initialize configuration, database, logging, and HTTP server.
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    // Đọc và kiểm tra cấu hình ứng dụng.
-    // Load and validate application settings.
+/// Khởi tạo cấu hình, logging, database và application state.
+/// Initialize configuration, logging, database, and application state.
+pub async fn initialize() -> Result<(Settings, AppState), Box<dyn std::error::Error>> {
+    // Load application settings.
     let settings = Settings::from_env()?;
 
-    // Khởi tạo logging theo LOG_LEVEL.
-    // Initialize logging according to LOG_LEVEL.
+    // Initialize logging.
     let filter = EnvFilter::try_new(&settings.log_level)?;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     tracing::info!(
         environment = %settings.environment,
         "ForgeRust configuration loaded"
     );
 
-    // Tạo connection pool cho MariaDB.
-    // Create the MariaDB connection pool.
+    // Create database connection pool.
     let database_pool = create_pool(&settings.database).await?;
 
-    run_migrations(&database_pool).await?;
-
-    // Kiểm tra database trước khi khởi động HTTP server.
-    // Check the database before starting the HTTP server.
+    // Check database connection.
     check_database(&database_pool).await?;
 
     tracing::info!(
@@ -48,18 +39,26 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "MariaDB connection established"
     );
 
-    // Khởi tạo trạng thái dùng chung của ứng dụng.
-    // Initialize shared application state.
-    let app_state = AppState::new(database_pool.clone());
+    // Create shared application state.
+    let app_state = AppState::new(database_pool, settings.auth.clone());
 
-    // Tạo HTTP router.
-    // Create the HTTP router.
+    Ok((settings, app_state))
+}
+
+/// Khởi động HTTP server với application state có sẵn.
+/// Start HTTP server with an existing application state.
+pub async fn run_server(
+    settings: Settings,
+    app_state: AppState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep database pool for shutdown cleanup.
+    let database_pool = app_state.db.clone();
+
+    // Create HTTP router.
     let app = create_router(app_state);
 
-    // Khởi tạo TCP listener.
-    // Initialize the TCP listener.
+    // Initialize TCP listener.
     let address = format!("{}:{}", settings.host, settings.port);
-
     let listener = TcpListener::bind(&address).await?;
 
     tracing::info!(
@@ -67,59 +66,105 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "ForgeRust server started"
     );
 
-    // Chạy HTTP server và kích hoạt graceful shutdown khi nhận tín hiệu.
-    // Run the HTTP server and trigger graceful shutdown when a signal is received.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Run HTTP server.
+    let server_result = {
+        // Channel used to notify Axum to begin graceful shutdown.
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-    tracing::info!("HTTP server stopped");
+        let server = async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        };
 
-    // Đóng MariaDB connection pool sau khi HTTP server đã dừng.
-    // Close the MariaDB connection pool after the HTTP server has stopped.
+        tokio::pin!(server);
+
+        tokio::select! {
+            // Server exits unexpectedly or encounters an error.
+            result = &mut server => {
+                Some(result)
+            }
+
+            // Receive Ctrl+C or SIGTERM.
+            _ = shutdown_signal() => {
+                tracing::info!(
+                    timeout_seconds = 30,
+                    "Starting graceful shutdown"
+                );
+
+                // Notify Axum to stop accepting new connections.
+                let _ = shutdown_tx.send(());
+
+                // Wait for active requests, up to 30 seconds.
+                match timeout(Duration::from_secs(30), &mut server).await {
+                    Ok(result) => {
+                        tracing::info!("All active HTTP requests completed");
+                        Some(result)
+                    }
+
+                    Err(_) => {
+                        tracing::warn!(
+                            "Graceful shutdown timeout reached; stopping server"
+                        );
+
+                        None
+                    }
+                }
+            }
+        }
+    };
+
+    // Close database connection pool.
+    tracing::info!("Closing database connection pool...");
+
     database_pool.close().await;
 
-    tracing::info!("MariaDB connection pool closed");
+    tracing::info!("Database connection pool closed");
 
-    tracing::info!("ForgeRust shutdown completed");
+    // Propagate HTTP server errors after cleanup.
+    if let Some(result) = server_result {
+        result?;
+    }
+
+    tracing::info!("ForgeRust server stopped");
 
     Ok(())
 }
 
-/// Chờ tín hiệu Ctrl+C hoặc SIGTERM để bắt đầu graceful shutdown.
-/// Wait for Ctrl+C or SIGTERM to initiate graceful shutdown.
+/// Khởi động ForgeRust theo chế độ server truyền thống.
+/// Start ForgeRust using the traditional server mode.
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let (settings, app_state) = initialize().await?;
+
+    run_server(settings, app_state).await
+}
+
+/// Wait for Ctrl+C or SIGTERM.
 async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to install Ctrl+C handler");
+    };
+
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-
-        let mut terminate = signal(SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler");
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("Failed to install SIGTERM handler");
 
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(error) = result {
-                    tracing::error!(
-                        error = %error,
-                        "Failed to listen for Ctrl+C"
-                    );
-                }
-            }
-            _ = terminate.recv() => {
-                tracing::info!("Received SIGTERM signal");
-            }
+            _ = ctrl_c => {}
+            _ = terminate.recv() => {}
         }
     }
 
     #[cfg(not(unix))]
     {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(
-                error = %error,
-                "Failed to listen for Ctrl+C"
-            );
-        }
+        ctrl_c.await;
     }
 
-    tracing::info!("Graceful shutdown signal received");
+    tracing::info!("Shutdown signal received, shutting down server...");
 }

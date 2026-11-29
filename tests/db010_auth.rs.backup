@@ -1,0 +1,1143 @@
+mod auth_register {
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
+};
+use forgerust::{app_state::AppState, config::AuthSettings, server::router::create_router};
+use serde_json::{Value, json};
+use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// Tạo cấu hình JWT dành riêng cho integration test.
+/// Create JWT settings specifically for integration tests.
+fn test_auth_settings() -> AuthSettings {
+    AuthSettings {
+        jwt_secret: "integration-test-secret-key-at-least-32-bytes".to_string(),
+        jwt_issuer: "ForgeRust".to_string(),
+        jwt_audience: "ForgeRust API".to_string(),
+        access_token_ttl_secs: 900,
+        refresh_token_ttl_secs: 604800,
+    }
+}
+
+/// Chứa router và database pool dùng trong integration test.
+/// Hold the router and database pool used by integration tests.
+struct TestApp {
+    app: Router,
+    pool: MySqlPool,
+}
+
+/// Khởi tạo database pool, migrations và application router.
+/// Initialize the database pool, migrations, and application router.
+async fn create_test_app() -> TestApp {
+    dotenvy::dotenv().ok();
+
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be configured for integration tests");
+
+    let pool = MySqlPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await
+        .expect("Could not connect to test database");
+
+    let state = AppState::new(pool.clone(), test_auth_settings());
+    let app = create_router(state);
+
+    TestApp { app, pool }
+}
+
+/// Gửi JSON request và đọc HTTP response.
+/// Send a JSON request and read the HTTP response.
+async fn send_json(app: Router, method: Method, uri: &str, payload: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .expect("Could not build HTTP request");
+
+    let response = app.oneshot(request).await.expect("HTTP request failed");
+
+    let status = response.status();
+
+    let body = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("Could not read HTTP response body");
+
+    let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+
+    (status, json)
+}
+
+/// Gửi request đăng ký tài khoản.
+/// Send a user registration request.
+async fn send_register(
+    app: Router,
+    username: &str,
+    email: &str,
+    password: &str,
+) -> (StatusCode, Value) {
+    send_json(
+        app,
+        Method::POST,
+        "/api/auth/register",
+        json!({
+            "username": username,
+            "email": email,
+            "password": password
+        }),
+    )
+    .await
+}
+
+/// Gửi request đăng nhập.
+/// Send a login request.
+async fn send_login(app: Router, username: &str, password: &str) -> (StatusCode, Value) {
+    send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        json!({
+            "username": username,
+            "password": password
+        }),
+    )
+    .await
+}
+
+/// Xóa user và role assignment được tạo bởi test.
+/// Delete the user and role assignments created by a test.
+async fn cleanup_user(pool: &MySqlPool, username: &str) {
+    sqlx::query(
+        r#"
+        DELETE FROM user_roles
+        WHERE user_id IN (
+            SELECT id FROM users WHERE username = ?
+        )
+        "#,
+    )
+    .bind(username)
+    .execute(pool)
+    .await
+    .expect("Could not clean up user roles");
+
+    sqlx::query("DELETE FROM users WHERE username = ?")
+        .bind(username)
+        .execute(pool)
+        .await
+        .expect("Could not clean up test user");
+}
+
+/// Tạo username và email riêng biệt cho mỗi test.
+/// Generate unique username and email for each test.
+fn unique_credentials(prefix: &str) -> (String, String) {
+    let suffix = Uuid::new_v4().simple().to_string();
+
+    (
+        format!("{prefix}_{suffix}"),
+        format!("{suffix}@example.test"),
+    )
+}
+
+#[tokio::test]
+async fn register_should_create_user_and_assign_user_role() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("register");
+    let password = "StrongPassword123!";
+
+    let (status, body) = send_register(test.app.clone(), &username, &email, password).await;
+
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["username"], username);
+    assert_eq!(body["email"], email);
+    assert!(body["id"].as_u64().is_some());
+    assert!(body.get("password_hash").is_none());
+
+    let user_id = body["id"].as_u64().unwrap();
+
+    let user = sqlx::query_as::<_, (String, bool)>(
+        "SELECT password_hash, is_active FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_one(&test.pool)
+    .await
+    .unwrap();
+
+    assert!(user.0.starts_with("$argon2id$"));
+    assert_ne!(user.0, password);
+    assert!(user.1);
+
+    let roles = sqlx::query_as::<_, (String,)>(
+        r#"
+        SELECT r.role_key
+        FROM roles r
+        INNER JOIN user_roles ur ON ur.role_id = r.id
+        WHERE ur.user_id = ?
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&test.pool)
+    .await
+    .unwrap();
+
+    assert!(roles.iter().any(|role| role.0 == "user"));
+    assert!(!roles.iter().any(|role| role.0 == "admin"));
+
+    cleanup_user(&test.pool, &username).await;
+}
+
+#[tokio::test]
+async fn register_should_reject_duplicate_username() {
+    let test = create_test_app().await;
+    let (username, email1) = unique_credentials("duplicate_user");
+    let (_, email2) = unique_credentials("duplicate_email");
+
+    let (status, _) =
+        send_register(test.app.clone(), &username, &email1, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) =
+        send_register(test.app.clone(), &username, &email2, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    cleanup_user(&test.pool, &username).await;
+}
+
+#[tokio::test]
+async fn register_should_reject_duplicate_email() {
+    let test = create_test_app().await;
+    let (username1, email) = unique_credentials("first_user");
+    let (username2, _) = unique_credentials("second_user");
+
+    let (status, _) =
+        send_register(test.app.clone(), &username1, &email, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) =
+        send_register(test.app.clone(), &username2, &email, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    cleanup_user(&test.pool, &username1).await;
+    cleanup_user(&test.pool, &username2).await;
+}
+
+#[tokio::test]
+async fn register_should_reject_empty_username() {
+    let test = create_test_app().await;
+    let (_, email) = unique_credentials("empty_username");
+
+    let (status, _) = send_register(test.app, "", &email, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn register_should_reject_empty_email() {
+    let test = create_test_app().await;
+    let (username, _) = unique_credentials("empty_email");
+
+    let (status, _) = send_register(test.app, &username, "", "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn register_should_reject_empty_password() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("empty_password");
+
+    let (status, _) = send_register(test.app, &username, &email, "").await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn login_should_return_access_token_with_valid_credentials() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("login_success");
+    let password = "StrongPassword123!";
+
+    let (register_status, _) = send_register(test.app.clone(), &username, &email, password).await;
+
+    assert_eq!(register_status, StatusCode::CREATED);
+
+    let (status, body) = send_login(test.app.clone(), &username, password).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(body["expires_in"], 900);
+
+    cleanup_user(&test.pool, &username).await;
+}
+
+#[tokio::test]
+async fn login_should_reject_incorrect_password() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("login_wrong_password");
+
+    let (register_status, _) =
+        send_register(test.app.clone(), &username, &email, "StrongPassword123!").await;
+
+    assert_eq!(register_status, StatusCode::CREATED);
+
+    let (status, _) = send_login(test.app.clone(), &username, "WrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    cleanup_user(&test.pool, &username).await;
+}
+
+#[tokio::test]
+async fn login_should_reject_nonexistent_user() {
+    let test = create_test_app().await;
+    let (username, _) = unique_credentials("nonexistent");
+
+    let (status, _) = send_login(test.app, &username, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_should_reject_inactive_user() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("inactive_user");
+
+    let (register_status, body) =
+        send_register(test.app.clone(), &username, &email, "StrongPassword123!").await;
+
+    assert_eq!(register_status, StatusCode::CREATED);
+
+    let user_id = body["id"].as_u64().unwrap();
+
+    sqlx::query("UPDATE users SET is_active = FALSE WHERE id = ?")
+        .bind(user_id)
+        .execute(&test.pool)
+        .await
+        .expect("Could not deactivate test user");
+
+    let (status, _) = send_login(test.app.clone(), &username, "StrongPassword123!").await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    cleanup_user(&test.pool, &username).await;
+}
+}
+mod users_roles_service {
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+
+use forgerust::{
+    modules::{
+        roles::{model::NewRole, service::RoleService},
+        users::{model::NewUser, service::UserService},
+    },
+    shared::error::AppError,
+};
+
+/// Tạo kết nối MariaDB dành cho integration test.
+/// Create a MariaDB connection for integration testing.
+async fn create_test_pool() -> MySqlPool {
+    dotenvy::dotenv().ok();
+
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be configured");
+
+    MySqlPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await
+        .expect("Failed to connect to MariaDB")
+}
+
+/// Kiểm tra nghiệp vụ User và Role với MariaDB thật.
+/// Test User and Role business operations against a real MariaDB database.
+#[tokio::test]
+async fn users_roles_service_operations() {
+    let pool = create_test_pool().await;
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("Database migrations failed");
+
+    let unique_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let username = format!("test_user_{unique_id}");
+    let email = format!("test_{unique_id}@example.com");
+    let role_key = format!("test_role_{unique_id}");
+
+    let user_service = UserService::new(pool.clone());
+    let role_service = RoleService::new(pool.clone());
+
+    // 1. Create user.
+    let new_user = NewUser {
+        username: username.clone(),
+        email: email.clone(),
+        password_hash: "test_password_hash".to_string(),
+    };
+
+    let user = user_service
+        .create(&new_user)
+        .await
+        .expect("User creation failed");
+
+    assert!(user.id > 0);
+    assert_eq!(user.username, username);
+    assert_eq!(user.email, email);
+    assert!(user.is_active);
+
+    // 2. Find user by ID, username and email.
+    let found_by_id = user_service
+        .find_by_id(user.id)
+        .await
+        .expect("Find user by ID failed");
+
+    assert_eq!(found_by_id.id, user.id);
+
+    let found_by_username = user_service
+        .find_by_username(&username)
+        .await
+        .expect("Find user by username failed");
+
+    assert_eq!(found_by_username.id, user.id);
+
+    let found_by_email = user_service
+        .find_by_email(&email)
+        .await
+        .expect("Find user by email failed");
+
+    assert_eq!(found_by_email.id, user.id);
+
+    // 3. Duplicate username and email must return Conflict.
+    let duplicate_username = NewUser {
+        username: username.clone(),
+        email: format!("other_{unique_id}@example.com"),
+        password_hash: "test_hash".to_string(),
+    };
+
+    assert!(matches!(
+        user_service.create(&duplicate_username).await,
+        Err(AppError::Conflict(_))
+    ));
+
+    let duplicate_email = NewUser {
+        username: format!("other_{unique_id}"),
+        email: email.clone(),
+        password_hash: "test_hash".to_string(),
+    };
+
+    assert!(matches!(
+        user_service.create(&duplicate_email).await,
+        Err(AppError::Conflict(_))
+    ));
+
+    // 4. Update user active status.
+    user_service
+        .update_active_status(user.id, false)
+        .await
+        .expect("Update user active status failed");
+
+    let inactive_user = user_service
+        .find_by_id(user.id)
+        .await
+        .expect("Find inactive user failed");
+
+    assert!(!inactive_user.is_active);
+
+    // 5. Update password hash.
+    user_service
+        .update_password_hash(user.id, "updated_test_hash")
+        .await
+        .expect("Update password hash failed");
+
+    let updated_user = user_service
+        .find_by_id(user.id)
+        .await
+        .expect("Find updated user failed");
+
+    assert_eq!(updated_user.password_hash, "updated_test_hash");
+
+    // 6. Find all users.
+    let users = user_service
+        .find_all()
+        .await
+        .expect("Find all users failed");
+
+    assert!(users.iter().any(|item| item.id == user.id));
+
+    // 7. Create role.
+    let new_role = NewRole {
+        role_key: role_key.clone(),
+        name: "Test Role".to_string(),
+        description: Some("Integration test role".to_string()),
+    };
+
+    let role = role_service
+        .create(&new_role)
+        .await
+        .expect("Role creation failed");
+
+    assert!(role.id > 0);
+    assert_eq!(role.role_key, role_key);
+
+    // 8. Find role by ID and key.
+    let found_role_by_id = role_service
+        .find_by_id(role.id)
+        .await
+        .expect("Find role by ID failed");
+
+    assert_eq!(found_role_by_id.id, role.id);
+
+    let found_role_by_key = role_service
+        .find_by_key(&role_key)
+        .await
+        .expect("Find role by key failed");
+
+    assert_eq!(found_role_by_key.id, role.id);
+
+    // 9. Duplicate role key must return Conflict.
+    assert!(matches!(
+        role_service.create(&new_role).await,
+        Err(AppError::Conflict(_))
+    ));
+
+    // 10. Find all roles.
+    let roles = role_service
+        .find_all()
+        .await
+        .expect("Find all roles failed");
+
+    assert!(roles.iter().any(|item| item.id == role.id));
+
+    // 11. Assign role to user.
+    let assigned = role_service
+        .assign_to_user(user.id, role.id)
+        .await
+        .expect("Assign role failed");
+
+    assert!(assigned);
+
+    // Assigning the same role again should be idempotent.
+    let assigned_again = role_service
+        .assign_to_user(user.id, role.id)
+        .await
+        .expect("Duplicate role assignment failed");
+
+    assert!(!assigned_again);
+
+    // 12. Find roles assigned to user.
+    let user_roles = role_service
+        .find_by_user_id(user.id)
+        .await
+        .expect("Find user roles failed");
+
+    assert!(user_roles.iter().any(|item| item.id == role.id));
+
+    // 13. Remove role from user.
+    role_service
+        .remove_from_user(user.id, role.id)
+        .await
+        .expect("Remove role failed");
+
+    assert!(matches!(
+        role_service.remove_from_user(user.id, role.id).await,
+        Err(AppError::NotFound)
+    ));
+
+    // 14. Non-existent records must return NotFound.
+    assert!(matches!(
+        user_service.find_by_id(u64::MAX).await,
+        Err(AppError::NotFound)
+    ));
+
+    assert!(matches!(
+        role_service.find_by_id(u64::MAX).await,
+        Err(AppError::NotFound)
+    ));
+
+    // 15. Clean up test records.
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .expect("Failed to clean up test user");
+
+    sqlx::query("DELETE FROM roles WHERE id = ?")
+        .bind(role.id)
+        .execute(&pool)
+        .await
+        .expect("Failed to clean up test role");
+
+    pool.close().await;
+}
+}
+
+mod refresh_token_repository {
+    use chrono::{Duration, Utc};
+    use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+    use uuid::Uuid;
+
+    use forgerust::modules::auth::repository::RefreshTokenRepository;
+
+    /// Tạo kết nối MariaDB và chạy migrations.
+    /// Connect to MariaDB and run database migrations.
+    async fn create_test_pool() -> MySqlPool {
+        dotenvy::dotenv().ok();
+
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be configured");
+
+        let pool = MySqlPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("Could not connect to MariaDB");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("Database migrations failed");
+
+        pool
+    }
+
+    /// Kiểm thử toàn bộ thao tác Refresh Token Repository.
+    /// Test all Refresh Token Repository operations.
+    #[tokio::test]
+    async fn refresh_token_repository_operations() {
+        let pool = create_test_pool().await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let username = format!("refresh_test_{suffix}");
+        let email = format!("{suffix}@example.test");
+
+        let user_result = sqlx::query(
+            r#"
+            INSERT INTO users (username, email, password_hash)
+            VALUES (?, ?, ?)
+            "#,
+        )
+        .bind(&username)
+        .bind(&email)
+        .bind("integration_test_hash")
+        .execute(&pool)
+        .await
+        .expect("Could not create test user");
+
+        let user_id = user_result.last_insert_id();
+
+        let family_a = Uuid::new_v4().to_string();
+        let family_b = Uuid::new_v4().to_string();
+
+        let expires_at = (Utc::now() + Duration::days(7)).naive_utc();
+
+        // 1. Create three refresh tokens.
+        // Tạo ba refresh token.
+        let token_a = RefreshTokenRepository::create(
+            &pool,
+            user_id,
+            &format!("hash_a_{suffix}"),
+            &family_a,
+            expires_at,
+        )
+        .await
+        .expect("Could not create token A");
+
+        let token_b = RefreshTokenRepository::create(
+            &pool,
+            user_id,
+            &format!("hash_b_{suffix}"),
+            &family_a,
+            expires_at,
+        )
+        .await
+        .expect("Could not create token B");
+
+        let token_c = RefreshTokenRepository::create(
+            &pool,
+            user_id,
+            &format!("hash_c_{suffix}"),
+            &family_b,
+            expires_at,
+        )
+        .await
+        .expect("Could not create token C");
+
+        assert!(token_a.id > 0);
+        assert!(token_b.id > 0);
+        assert!(token_c.id > 0);
+
+        // 2. Find token by hash.
+        // Tìm token theo hash.
+        let found = RefreshTokenRepository::find_by_hash(
+            &pool,
+            &token_a.token_hash,
+        )
+        .await
+        .expect("Find token failed")
+        .expect("Token should exist");
+
+        assert_eq!(found.id, token_a.id);
+        assert_eq!(found.user_id, user_id);
+        assert_eq!(found.token_family_id, family_a);
+        assert!(found.revoked_at.is_none());
+
+        // 3. Revoke token by ID.
+        // Thu hồi token theo ID.
+        let revoked = RefreshTokenRepository::revoke_by_id(
+            &pool,
+            token_a.id,
+        )
+        .await
+        .expect("Revoke token by ID failed");
+
+        assert_eq!(revoked, 1);
+
+        // Revoke the same token again; it must not be updated.
+        let revoked_again = RefreshTokenRepository::revoke_by_id(
+            &pool,
+            token_a.id,
+        )
+        .await
+        .expect("Repeated revoke failed");
+
+        assert_eq!(revoked_again, 0);
+
+        let found = RefreshTokenRepository::find_by_hash(
+            &pool,
+            &token_a.token_hash,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(found.revoked_at.is_some());
+
+        // 4. Revoke remaining tokens in family A.
+        // Thu hồi các token còn lại trong family A.
+        let revoked_family = RefreshTokenRepository::revoke_by_family_id(
+            &pool,
+            &family_a,
+        )
+        .await
+        .expect("Revoke family failed");
+
+        assert_eq!(revoked_family, 1);
+
+        let found_b = RefreshTokenRepository::find_by_hash(
+            &pool,
+            &token_b.token_hash,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(found_b.revoked_at.is_some());
+
+        // 5. Revoke all remaining tokens of the user.
+        // Thu hồi tất cả token còn lại của user.
+        let revoked_user = RefreshTokenRepository::revoke_all_by_user_id(
+            &pool,
+            user_id,
+        )
+        .await
+        .expect("Revoke all user tokens failed");
+
+        assert_eq!(revoked_user, 1);
+
+        let found_c = RefreshTokenRepository::find_by_hash(
+            &pool,
+            &token_c.token_hash,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(found_c.revoked_at.is_some());
+
+        // 6. Revoke all again; no active token should remain.
+        // Thu hồi lần nữa; không còn token hoạt động.
+        let revoked_again = RefreshTokenRepository::revoke_all_by_user_id(
+            &pool,
+            user_id,
+        )
+        .await
+        .expect("Repeated user revoke failed");
+
+        assert_eq!(revoked_again, 0);
+
+        // 7. Clean up test user and related records.
+        // Xóa user test và các bản ghi liên quan.
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("Could not clean up test user");
+
+        pool.close().await;
+    }
+}
+mod refresh_token_service {
+    use chrono::{Duration, Utc};
+    use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+    use uuid::Uuid;
+
+    use forgerust::{
+        config::AuthSettings,
+        modules::auth::{
+            refresh::hash_refresh_token,
+            refresh_service::RefreshTokenService,
+            repository::RefreshTokenRepository,
+        },
+    };
+
+    /// Tạo kết nối MariaDB và chạy migrations.
+    /// Connect to MariaDB and run database migrations.
+    async fn create_test_pool() -> MySqlPool {
+        dotenvy::dotenv().ok();
+
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be configured");
+
+        let pool = MySqlPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("Could not connect to MariaDB");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("Database migrations failed");
+
+        pool
+    }
+
+    /// Tạo cấu hình xác thực dành cho integration test.
+    /// Create authentication settings for integration tests.
+    fn test_auth_settings() -> AuthSettings {
+        AuthSettings {
+            jwt_secret: "integration_test_secret_at_least_32_bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        }
+    }
+
+    /// Kiểm thử phát hành, xác thực và thu hồi refresh token.
+    /// Test refresh token issuance, validation, and revocation.
+    #[tokio::test]
+    async fn refresh_token_service_lifecycle() {
+        let pool = create_test_pool().await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let username = format!("refresh_service_{suffix}");
+        let email = format!("{suffix}@example.test");
+
+        let user_result = sqlx::query(
+            r#"
+            INSERT INTO users (username, email, password_hash)
+            VALUES (?, ?, ?)
+            "#,
+        )
+        .bind(&username)
+        .bind(&email)
+        .bind("integration_test_hash")
+        .execute(&pool)
+        .await
+        .expect("Could not create test user");
+
+        let user_id = user_result.last_insert_id();
+
+        let service = RefreshTokenService::new(
+            pool.clone(),
+            test_auth_settings(),
+        );
+
+        // 1. Issue a refresh token.
+        // Phát hành refresh token.
+        let issued = service
+            .issue(user_id)
+            .await
+            .expect("Could not issue refresh token");
+
+        assert!(!issued.refresh_token.is_empty());
+        assert_eq!(issued.expires_in, 604800);
+
+        // 2. Validate the issued refresh token.
+        // Xác thực refresh token vừa phát hành.
+        let validated = service
+            .validate(&issued.refresh_token)
+            .await
+            .expect("Issued refresh token should be valid");
+
+        assert_eq!(validated.user_id, user_id);
+        assert!(validated.revoked_at.is_none());
+
+        // 3. Revoke the token.
+        // Thu hồi refresh token.
+        let revoked = service
+            .revoke(&issued.refresh_token)
+            .await
+            .expect("Could not revoke refresh token");
+
+        assert!(revoked);
+
+        // Revoke again; no active token should be updated.
+        // Thu hồi lần nữa; token đã thu hồi không được cập nhật lại.
+        let revoked_again = service
+            .revoke(&issued.refresh_token)
+            .await
+            .expect("Repeated revoke failed");
+
+        assert!(!revoked_again);
+
+        // 4. A revoked token must not be valid.
+        // Token đã thu hồi không được phép xác thực.
+        assert!(service.validate(&issued.refresh_token).await.is_err());
+
+        // 5. Issue another token and revoke its family.
+        // Phát hành token khác và thu hồi toàn bộ family của nó.
+        let family_token = service
+            .issue(user_id)
+            .await
+            .expect("Could not issue family token");
+
+        let family_hash = hash_refresh_token(&family_token.refresh_token);
+
+        let family_record = RefreshTokenRepository::find_by_hash(
+            &pool,
+            &family_hash,
+        )
+        .await
+        .expect("Could not find family token")
+        .expect("Family token should exist");
+
+        let revoked_family = service
+            .revoke_family(&family_record.token_family_id)
+            .await
+            .expect("Could not revoke token family");
+
+        assert_eq!(revoked_family, 1);
+        assert!(service.validate(&family_token.refresh_token).await.is_err());
+
+        // 6. Issue another token and revoke all tokens for the user.
+        // Phát hành token khác và thu hồi tất cả token của user.
+        let user_token = service
+            .issue(user_id)
+            .await
+            .expect("Could not issue user token");
+
+        let revoked_user = service
+            .revoke_all_for_user(user_id)
+            .await
+            .expect("Could not revoke all user tokens");
+
+        assert_eq!(revoked_user, 1);
+        assert!(service.validate(&user_token.refresh_token).await.is_err());
+
+        // 7. Expired refresh tokens must not be valid.
+        // Refresh token hết hạn không được phép xác thực.
+        let expired_raw_token = format!("expired_{suffix}");
+        let expired_hash = hash_refresh_token(&expired_raw_token);
+        let expired_family = Uuid::new_v4().to_string();
+        let expired_at = (Utc::now() - Duration::seconds(60)).naive_utc();
+
+        RefreshTokenRepository::create(
+            &pool,
+            user_id,
+            &expired_hash,
+            &expired_family,
+            expired_at,
+        )
+        .await
+        .expect("Could not create expired token");
+
+        assert!(service.validate(&expired_raw_token).await.is_err());
+
+        // 8. Clean up test user and related records.
+        // Xóa user test và các bản ghi liên quan.
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("Could not clean up test user");
+
+        pool.close().await;
+    }
+}
+
+
+mod refresh_token_rotation {
+    use chrono::{Duration, Utc};
+    use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+    use uuid::Uuid;
+
+    use forgerust::{
+        config::AuthSettings,
+        modules::auth::{
+            refresh_service::RefreshTokenService,
+            repository::RefreshTokenRepository,
+        },
+    };
+
+    /// Tạo kết nối MariaDB và chạy migrations.
+    /// Connect to MariaDB and run database migrations.
+    async fn create_test_pool() -> MySqlPool {
+        dotenvy::dotenv().ok();
+
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be configured");
+
+        let pool = MySqlPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("Could not connect to MariaDB");
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("Database migrations failed");
+
+        pool
+    }
+
+    /// Tạo cấu hình xác thực dành cho integration test.
+    /// Create authentication settings for integration tests.
+    fn test_auth_settings() -> AuthSettings {
+        AuthSettings {
+            jwt_secret: "integration_test_secret_at_least_32_bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        }
+    }
+
+    /// Kiểm thử rotation thành công và phát hiện reuse.
+    /// Test successful rotation and refresh token reuse detection.
+    #[tokio::test]
+    async fn refresh_token_rotation_and_reuse_detection() {
+        let pool = create_test_pool().await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let username = format!("rotation_test_{suffix}");
+        let email = format!("{suffix}@example.test");
+
+        let user_result = sqlx::query(
+            r#"
+            INSERT INTO users (username, email, password_hash)
+            VALUES (?, ?, ?)
+            "#,
+        )
+        .bind(&username)
+        .bind(&email)
+        .bind("integration_test_hash")
+        .execute(&pool)
+        .await
+        .expect("Could not create test user");
+
+        let user_id = user_result.last_insert_id();
+
+        let service = RefreshTokenService::new(
+            pool.clone(),
+            test_auth_settings(),
+        );
+
+        // 1. Issue the initial refresh token.
+        // Phát hành refresh token ban đầu.
+        let initial = service
+            .issue(user_id)
+            .await
+            .expect("Could not issue initial token");
+
+        // 2. Rotate the initial token.
+        // Xoay vòng token ban đầu.
+        let rotated = service
+            .rotate(&initial.refresh_token)
+            .await
+            .expect("Could not rotate refresh token");
+
+        assert!(!rotated.refresh_token.is_empty());
+        assert_ne!(initial.refresh_token, rotated.refresh_token);
+        assert_eq!(rotated.expires_in, 604800);
+
+        // 3. The old token must no longer be valid.
+        // Token cũ không còn hợp lệ.
+        assert!(
+            service.validate(&initial.refresh_token).await.is_err()
+        );
+
+        // 4. The new token must be valid.
+        // Token mới phải hợp lệ.
+        let new_record = service
+            .validate(&rotated.refresh_token)
+            .await
+            .expect("Rotated token should be valid");
+
+        assert_eq!(new_record.user_id, user_id);
+
+        // 5. Reuse the old token.
+        // Sử dụng lại token cũ.
+        assert!(
+            service.rotate(&initial.refresh_token).await.is_err()
+        );
+
+        // 6. Reuse detection must revoke the entire token family,
+        // including the newly issued token.
+        // Phát hiện reuse phải thu hồi toàn bộ family,
+        // bao gồm cả token mới vừa được cấp.
+        assert!(
+            service.validate(&rotated.refresh_token).await.is_err()
+        );
+
+        // 7. Create an expired token directly in the repository.
+        // Tạo token hết hạn trực tiếp trong repository.
+        let expired_raw = format!("expired_rotation_{suffix}");
+        let expired_hash =
+            forgerust::modules::auth::refresh::hash_refresh_token(&expired_raw);
+        let expired_family = Uuid::new_v4().to_string();
+        let expired_at = (Utc::now() - Duration::seconds(60)).naive_utc();
+
+        RefreshTokenRepository::create(
+            &pool,
+            user_id,
+            &expired_hash,
+            &expired_family,
+            expired_at,
+        )
+        .await
+        .expect("Could not create expired token");
+
+        // 8. Expired token must not be rotated.
+        // Token hết hạn không được phép rotation.
+        assert!(service.rotate(&expired_raw).await.is_err());
+
+        // 9. Clean up test user and related records.
+        // Xóa user test và các bản ghi liên quan.
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("Could not clean up test user");
+
+        pool.close().await;
+    }
+}

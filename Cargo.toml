@@ -2,20 +2,37 @@
 name = "forgerust"
 version = "0.1.0"
 edition = "2024"
+autobins = false
+default-run = "forgerust-server"
+
+[[bin]]
+name = "forgerust-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "forgerust"
+path = "src/bin/forgerust.rs"
 
 [dependencies]
 axum = "0.8.9"
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["full"] }
 serde_json = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4","serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
-sqlx = {
-    version = "0.8",
-    default-features = false,
-    features = ["runtime-tokio-rustls", "mysql", "migrate",  "macros", "json"]
+clap = { version = "4.5", features = ["derive"] }
+sqlx = { version = "0.8", default-features = false,
+    features = ["runtime-tokio-rustls", "mysql", "migrate",  "macros", "json","chrono"]
 }
+argon2="0.5"
+jsonwebtoken = "9"
+rpassword = "7"
+rand = "0.8"
+sha2 = "0.10"
+chrono = "0.4"
+url = "2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -1,4 +1,3 @@
-
 use serde::Serialize;
 
 /// Phản hồi chuẩn dùng chung cho các health endpoints.

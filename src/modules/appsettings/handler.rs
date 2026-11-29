@@ -1,85 +1,70 @@
-
 use axum::{
-   extract::{State, Path},
-   http::StatusCode,
-   Json,
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
 };
 
 use super::{
-   dto::{
-      AppSettingListResponse,
-      AppSettingResponse,
-      CreateAppSettingRequest,
-      UpdateAppSettingRequest,
-   },
-   model::NewAppSetting,
+    dto::{
+        AppSettingListResponse, AppSettingResponse, CreateAppSettingRequest,
+        UpdateAppSettingRequest,
+    },
+    model::NewAppSetting,
 };
 
-use crate::{
-   app_state::AppState,
-   shared::error::AppError,
-};
-
+use crate::{app_state::AppState, shared::error::AppError};
 
 /// Lấy danh sách application settings được phép công khai.
 /// Retrieve the list of application settings allowed for public access.
-pub async fn list(
-   State(state): State<AppState>,
-) -> Result<Json<AppSettingListResponse>, AppError> {
-   let settings = state.app_settings.find_public().await?;
+pub async fn list(State(state): State<AppState>) -> Result<Json<AppSettingListResponse>, AppError> {
+    let settings = state.app_settings.find_public().await?;
 
-   let items: Vec<AppSettingResponse> =
-      settings.into_iter().map(AppSettingResponse::from).collect();
+    let items: Vec<AppSettingResponse> =
+        settings.into_iter().map(AppSettingResponse::from).collect();
 
-   let total = items.len();
+    let total = items.len();
 
-   Ok(Json(AppSettingListResponse {
-      items,
-      total,
-   }))
+    Ok(Json(AppSettingListResponse { items, total }))
 }
 
 /// Lấy application setting công khai theo key.
 /// Retrieve a public application setting by its key.
 pub async fn get_by_key(
-   State(state): State<AppState>,
-   Path(key): Path<String>,
+    State(state): State<AppState>,
+    Path(key): Path<String>,
 ) -> Result<Json<AppSettingResponse>, AppError> {
-   let setting = state.app_settings.find_by_key(&key).await?;
+    let setting = state.app_settings.find_by_key(&key).await?;
 
-   if !setting.is_public {
-      return Err(AppError::NotFound);
-   }
+    if !setting.is_public {
+        return Err(AppError::NotFound);
+    }
 
-   Ok(Json(AppSettingResponse::from(setting)))
+    Ok(Json(AppSettingResponse::from(setting)))
 }
 
 /// Tạo application setting mới.
 /// Create a new application setting.
 pub async fn create(
-   State(state): State<AppState>,
-   Json(request): Json<CreateAppSettingRequest>,
+    State(state): State<AppState>,
+    Json(request): Json<CreateAppSettingRequest>,
 ) -> Result<(StatusCode, Json<AppSettingResponse>), AppError> {
-   if request.setting_key.trim().is_empty() {
-      return Err(AppError::BadRequest(
-         "Setting key cannot be empty".to_string(),
-      ));
-   }
+    if request.setting_key.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Setting key cannot be empty".to_string(),
+        ));
+    }
 
-   let setting = NewAppSetting {
-      setting_key: request.setting_key,
-      value: request.value,
-      setting_group: request.setting_group,
-      description: request.description,
-      is_public: request.is_public,
-   };
+    let setting = NewAppSetting {
+        setting_key: request.setting_key,
+        value: request.value,
+        setting_group: request.setting_group,
+        description: request.description,
+        is_public: request.is_public,
+    };
 
-   let created = state.app_settings.create(&setting).await?;
+    let created = state.app_settings.create(&setting).await?;
 
-   Ok((
-      StatusCode::CREATED,
-      Json(AppSettingResponse::from(created)),
-   ))
+    Ok((StatusCode::CREATED, Json(AppSettingResponse::from(created))))
 }
 
 /// Cập nhật application setting theo key.

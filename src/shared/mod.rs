@@ -2,3 +2,4 @@
 // Declare the shared error-handling module for the entire application.
 
 pub mod error;
+pub mod security;

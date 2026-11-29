@@ -1,16 +1,15 @@
 use axum::{
-    body::{to_bytes, Body},
-    http::{Method, Request, Response, StatusCode},
     Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, Response, StatusCode},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::mysql::MySqlPoolOptions;
 use std::env;
 use tower::ServiceExt;
 
 use forgerust::{
-    app_state::AppState,
-    infrastructure::database::migration::run_migrations,
+    app_state::AppState, config::AuthSettings, infrastructure::database::migration::run_migrations,
     server::router::create_router,
 };
 
@@ -40,9 +39,7 @@ async fn send_request(
 /// Đọc JSON từ HTTP response.
 /// Read JSON from an HTTP response.
 async fn response_json(response: Response<Body>) -> Value {
-    let bytes = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
     serde_json::from_slice(&bytes).unwrap()
 }
@@ -53,8 +50,7 @@ async fn response_json(response: Response<Body>) -> Value {
 async fn appsettings_api_crud_operations() {
     dotenvy::dotenv().ok();
 
-    let database_url =
-        env::var("DATABASE_URL").expect("DATABASE_URL must be configured");
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be configured");
 
     let pool = MySqlPoolOptions::new()
         .max_connections(5)
@@ -66,7 +62,16 @@ async fn appsettings_api_crud_operations() {
         .await
         .expect("Failed to run database migrations");
 
-    let app = create_router(AppState::new(pool.clone()));
+    let app = create_router(AppState::new(
+        pool.clone(),
+        AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        },
+    ));
 
     let setting_key = format!("test.db009.api.{}", std::process::id());
 
@@ -148,8 +153,7 @@ async fn appsettings_api_crud_operations() {
 
     // 5. GET LIST: Kiểm tra setting xuất hiện trong danh sách công khai.
     // 5. GET LIST: Verify the setting appears in the public list.
-    let response =
-        send_request(&app, Method::GET, "/api/settings", None).await;
+    let response = send_request(&app, Method::GET, "/api/settings", None).await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -214,8 +218,7 @@ async fn appsettings_api_crud_operations() {
 
     // 9. DELETE: Xóa setting.
     // 9. DELETE: Delete the setting.
-    let response =
-        send_request(&app, Method::DELETE, &uri, None).await;
+    let response = send_request(&app, Method::DELETE, &uri, None).await;
 
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
@@ -227,8 +230,7 @@ async fn appsettings_api_crud_operations() {
 
     // 11. DELETE NOT FOUND: Xóa lại key không tồn tại.
     // 11. DELETE NOT FOUND: Reject deletion of a missing key.
-    let response =
-        send_request(&app, Method::DELETE, &uri, None).await;
+    let response = send_request(&app, Method::DELETE, &uri, None).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 

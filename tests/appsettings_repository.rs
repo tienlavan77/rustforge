@@ -2,9 +2,7 @@ use std::env;
 
 use forgerust::{
     modules::appsettings::{
-        model::NewAppSetting,
-        repository::AppSettingRepository,
-        service::AppSettingService,
+        model::NewAppSetting, repository::AppSettingRepository, service::AppSettingService,
     },
     shared::error::AppError,
 };
@@ -16,8 +14,7 @@ use sqlx::mysql::MySqlPoolOptions;
 async fn appsettings_repository_crud_operations() {
     dotenvy::dotenv().ok();
 
-    let database_url = env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be configured in .env");
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be configured in .env");
 
     let pool = MySqlPoolOptions::new()
         .max_connections(5)

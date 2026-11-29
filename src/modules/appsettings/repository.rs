@@ -42,10 +42,7 @@ impl AppSettingRepository {
 
     /// Tìm cấu hình theo ID.
     /// Find a setting by its ID.
-    pub async fn find_by_id(
-        pool: &MySqlPool,
-        id: u64,
-    ) -> Result<Option<AppSetting>, sqlx::Error> {
+    pub async fn find_by_id(pool: &MySqlPool, id: u64) -> Result<Option<AppSetting>, sqlx::Error> {
         sqlx::query_as::<_, AppSetting>(
             r#"
             SELECT
@@ -90,9 +87,7 @@ impl AppSettingRepository {
 
     /// Lấy toàn bộ cấu hình theo thứ tự nhóm và khóa.
     /// Retrieve all settings ordered by group and key.
-    pub async fn find_all(
-        pool: &MySqlPool,
-    ) -> Result<Vec<AppSetting>, sqlx::Error> {
+    pub async fn find_all(pool: &MySqlPool) -> Result<Vec<AppSetting>, sqlx::Error> {
         sqlx::query_as::<_, AppSetting>(
             r#"
             SELECT
@@ -112,9 +107,7 @@ impl AppSettingRepository {
 
     /// Lấy các cấu hình được phép công khai.
     /// Retrieve settings allowed to be publicly exposed.
-    pub async fn find_public(
-        pool: &MySqlPool,
-    ) -> Result<Vec<AppSetting>, sqlx::Error> {
+    pub async fn find_public(pool: &MySqlPool) -> Result<Vec<AppSetting>, sqlx::Error> {
         sqlx::query_as::<_, AppSetting>(
             r#"
             SELECT
@@ -167,16 +160,11 @@ impl AppSettingRepository {
 
     /// Xóa cấu hình theo khóa định danh.
     /// Delete a setting by its unique key.
-    pub async fn delete(
-        pool: &MySqlPool,
-        key: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            "DELETE FROM app_settings WHERE setting_key = ?",
-        )
-        .bind(key)
-        .execute(pool)
-        .await?;
+    pub async fn delete(pool: &MySqlPool, key: &str) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query("DELETE FROM app_settings WHERE setting_key = ?")
+            .bind(key)
+            .execute(pool)
+            .await?;
 
         Ok(result.rows_affected() > 0)
     }

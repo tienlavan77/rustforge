@@ -1,17 +1,9 @@
-
 use std::time::Duration;
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    Json,
-};
+use axum::{Json, extract::State, http::StatusCode};
 use sqlx::mysql::MySqlPoolOptions;
 
-use forgerust::{
-    app_state::AppState,
-    modules::health::handler,
-};
+use forgerust::{app_state::AppState, config::AuthSettings, modules::health::handler};
 
 /// Kiểm tra readiness trả HTTP 200 khi MariaDB hoạt động.
 /// Verify readiness returns HTTP 200 when MariaDB is available.
@@ -21,8 +13,8 @@ async fn readiness_returns_200_when_database_is_available() {
     // Load database configuration from the .env file.
     dotenvy::dotenv().ok();
 
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be configured in .env");
+    let database_url =
+        std::env::var("DATABASE_URL").expect("DATABASE_URL must be configured in .env");
 
     let pool = MySqlPoolOptions::new()
         .max_connections(1)
@@ -31,17 +23,22 @@ async fn readiness_returns_200_when_database_is_available() {
         .await
         .expect("Failed to connect to MariaDB for integration test");
 
-    let state = AppState::new(pool);
+    let state = AppState::new(
+        pool,
+        AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        },
+    );
 
-    let (status, Json(response)) =
-        handler::ready(State(state)).await;
+    let (status, Json(response)) = handler::ready(State(state)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status, "ready");
-    assert_eq!(
-        response.database.as_ref().unwrap().status,
-        "connected"
-    );
+    assert_eq!(response.database.as_ref().unwrap().status, "connected");
 }
 
 /// Kiểm tra readiness trả HTTP 503 khi database không khả dụng.
@@ -54,17 +51,22 @@ async fn readiness_returns_503_when_database_is_unavailable() {
         .connect_lazy("mysql://test:test@127.0.0.1:1/forgerust")
         .expect("Failed to create lazy MySQL pool");
 
-    let state = AppState::new(pool);
+    let state = AppState::new(
+        pool,
+        AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        },
+    );
 
-    let (status, Json(response)) =
-        handler::ready(State(state)).await;
+    let (status, Json(response)) = handler::ready(State(state)).await;
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.status, "not_ready");
-    assert_eq!(
-        response.database.as_ref().unwrap().status,
-        "unavailable"
-    );
+    assert_eq!(response.database.as_ref().unwrap().status, "unavailable");
 }
 
 /// Kiểm tra response lỗi readiness không tiết lộ thông tin database.
@@ -77,13 +79,21 @@ async fn readiness_does_not_expose_database_connection_details() {
         .connect_lazy("mysql://test:test@127.0.0.1:1/forgerust")
         .expect("Failed to create lazy MySQL pool");
 
-    let state = AppState::new(pool);
+    let state = AppState::new(
+        pool,
+        AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
+        },
+    );
 
-    let (_, Json(response)) =
-        handler::ready(State(state)).await;
+    let (_, Json(response)) = handler::ready(State(state)).await;
 
-    let response_json = serde_json::to_string(&response)
-        .expect("Failed to serialize readiness response");
+    let response_json =
+        serde_json::to_string(&response).expect("Failed to serialize readiness response");
 
     assert!(!response_json.contains("mysql://"));
     assert!(!response_json.contains("127.0.0.1"));

@@ -1,10 +1,4 @@
-
-use forgerust::config::{
-    DatabaseSettings,
-    Environment,
-    Settings,
-};
-
+use forgerust::config::{AuthSettings, DatabaseSettings, Environment, Settings};
 
 /// Kiểm tra khả năng parse các môi trường hợp lệ.
 /// Verify parsing of supported environments.
@@ -20,25 +14,16 @@ fn test_environment_parsing() {
         Environment::Production
     );
 
-    assert_eq!(
-        Environment::parse("test").unwrap(),
-        Environment::Test
-    );
+    assert_eq!(Environment::parse("test").unwrap(), Environment::Test);
 }
 
 /// Kiểm tra alias của các môi trường.
 /// Verify environment aliases.
 #[test]
 fn test_environment_aliases() {
-    assert_eq!(
-        Environment::parse("dev").unwrap(),
-        Environment::Development
-    );
+    assert_eq!(Environment::parse("dev").unwrap(), Environment::Development);
 
-    assert_eq!(
-        Environment::parse("prod").unwrap(),
-        Environment::Production
-    );
+    assert_eq!(Environment::parse("prod").unwrap(), Environment::Production);
 }
 
 /// Kiểm tra từ chối môi trường không hợp lệ.
@@ -97,6 +82,13 @@ fn valid_settings() -> Settings {
             url: "mysql://user:password@127.0.0.1:3306/forgerust".to_string(),
             max_connections: 10,
             acquire_timeout_secs: 5,
+        },
+        auth: AuthSettings {
+            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+            jwt_issuer: "ForgeRust".to_string(),
+            jwt_audience: "ForgeRust API".to_string(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 604800,
         },
     }
 }

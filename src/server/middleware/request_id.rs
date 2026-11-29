@@ -1,11 +1,6 @@
 use axum::{
-    body::{to_bytes, Body},
-    http::{
-        header::CONTENT_TYPE,
-        HeaderName,
-        HeaderValue,
-        Request,
-    },
+    body::{Body, to_bytes},
+    http::{HeaderName, HeaderValue, Request, header::CONTENT_TYPE},
     middleware::Next,
     response::Response,
 };
@@ -19,10 +14,7 @@ pub struct RequestId(pub String);
 
 /// Middleware tạo Request ID và bổ sung vào HTTP response.
 /// Middleware generates a Request ID and adds it to the HTTP response.
-pub async fn request_id_middleware(
-    mut request: Request<Body>,
-    next: Next,
-) -> Response {
+pub async fn request_id_middleware(mut request: Request<Body>, next: Next) -> Response {
     // Tạo UUID cho mỗi request.
     // Generate a UUID for every request.
     let request_id = Uuid::new_v4().to_string();
@@ -43,14 +35,12 @@ pub async fn request_id_middleware(
 
     response.headers_mut().insert(
         HeaderName::from_static("x-request-id"),
-        HeaderValue::from_str(&request_id)
-            .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+        HeaderValue::from_str(&request_id).unwrap_or_else(|_| HeaderValue::from_static("unknown")),
     );
 
     // Kiểm tra response có phải JSON lỗi hay không.
     // Check whether the response is a JSON error.
-    let is_error = response.status().is_client_error()
-        || response.status().is_server_error();
+    let is_error = response.status().is_client_error() || response.status().is_server_error();
 
     let is_json = response
         .headers()
@@ -81,10 +71,7 @@ pub async fn request_id_middleware(
     let updated_body = match serde_json::from_slice::<Value>(&body_bytes) {
         Ok(mut value) => {
             if let Some(object) = value.as_object_mut() {
-                object.insert(
-                    "request_id".to_string(),
-                    Value::String(request_id),
-                );
+                object.insert("request_id".to_string(), Value::String(request_id));
 
                 match serde_json::to_vec(&value) {
                     Ok(bytes) => Body::from(bytes),

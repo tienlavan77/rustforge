@@ -1,18 +1,10 @@
+use std::{sync::Arc, time::Duration};
 
-use std::{
-    sync::Arc,
-    time::Duration,
-};
-
-use axum::{
-    extract::State,
-    routing::get,
-    Router,
-};
+use axum::{Router, extract::State, routing::get};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, Notify},
+    sync::{Notify, oneshot},
     time::timeout,
 };
 
@@ -30,9 +22,7 @@ struct SlowRequestState {
 
 /// Handler mô phỏng một request xử lý trong thời gian dài.
 /// Handler simulating a long-running request.
-async fn slow_handler(
-    State(state): State<Arc<SlowRequestState>>,
-) -> &'static str {
+async fn slow_handler(State(state): State<Arc<SlowRequestState>>) -> &'static str {
     state.started.notify_one();
 
     state.release.notified().await;
@@ -100,12 +90,9 @@ async fn graceful_shutdown_waits_for_in_flight_request() {
 
     // Chờ xác nhận handler đã bắt đầu xử lý request.
     // Wait until the handler confirms request processing has started.
-    timeout(
-        Duration::from_secs(5),
-        state.started.notified(),
-    )
-    .await
-    .expect("Handler did not start processing the request");
+    timeout(Duration::from_secs(5), state.started.notified())
+        .await
+        .expect("Handler did not start processing the request");
 
     // Gửi tín hiệu graceful shutdown.
     // Send the graceful shutdown signal.
@@ -115,11 +102,7 @@ async fn graceful_shutdown_waits_for_in_flight_request() {
 
     // Xác nhận server chưa kết thúc khi request vẫn đang xử lý.
     // Verify the server has not stopped while the request is still running.
-    let shutdown_result = timeout(
-        Duration::from_millis(200),
-        &mut server_task,
-    )
-    .await;
+    let shutdown_result = timeout(Duration::from_millis(200), &mut server_task).await;
 
     assert!(
         shutdown_result.is_err(),
@@ -158,16 +141,13 @@ async fn graceful_shutdown_waits_for_in_flight_request() {
 
     // Chờ HTTP server shutdown hoàn tất.
     // Wait for the HTTP server to finish shutting down.
-    timeout(
-        Duration::from_secs(5),
-        &mut server_task,
-    )
-    .await
-    .expect("Server graceful shutdown timed out")
-    .expect("Server task panicked")
-    .expect("HTTP server returned an error");
+    timeout(Duration::from_secs(5), &mut server_task)
+        .await
+        .expect("Server graceful shutdown timed out")
+        .expect("Server task panicked")
+        .expect("HTTP server returned an error");
 
     // Xác nhận HTTP server đã shutdown hoàn tất.
-   // Confirm the HTTP server has completed shutdown.
-   println!("HTTP server graceful shutdown completed");
+    // Confirm the HTTP server has completed shutdown.
+    println!("HTTP server graceful shutdown completed");
 }
