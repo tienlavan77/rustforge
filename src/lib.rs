@@ -9,3 +9,4 @@ pub mod infrastructure;
 pub mod modules;
 pub mod server;
 pub mod shared;
+pub mod worker;

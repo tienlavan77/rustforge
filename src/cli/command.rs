@@ -1,3 +1,6 @@
+//! Command-line interface definitions for ForgeRust server and project tools.
+//! Định nghĩa các command CLI cho server ForgeRust và công cụ quản lý project.
+
 use clap::{Parser, Subcommand};
 
 /// ForgeRust command-line interface.
@@ -11,6 +14,12 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Run an isolated worker for one project.
+    /// Chạy worker được cô lập cho một project.
+    Worker {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
     /// Manage projects.
     Project {
         #[command(subcommand)]
@@ -52,6 +61,168 @@ pub enum ProjectCommand {
         description: Option<String>,
         #[arg(long)]
         language: Option<String>,
+    },
+
+    /// Activate the current or explicitly selected project worker.
+    /// Kích hoạt worker của project hiện tại hoặc project được chỉ định.
+    Activate {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+    /// Deactivate the current or explicitly selected project worker.
+    /// Tắt worker của project hiện tại hoặc project được chỉ định.
+    Deactivate {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+    /// Restart the current or explicitly selected project worker.
+    /// Khởi động lại worker của project hiện tại hoặc project được chỉ định.
+    Restart {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+    /// Show the current or explicitly selected project worker status.
+    /// Xem trạng thái worker của project hiện tại hoặc project được chỉ định.
+    Worker {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+
+    /// Manage project filesystem excerpt patterns.
+    /// Quản lý các pattern ngoại lệ filesystem của project.
+    Excerpt {
+        #[command(subcommand)]
+        command: ExcerptCommand,
+    },
+
+    /// Manage watcher and code-index exclusion patterns.
+    /// Quản lý các pattern loại trừ watcher và code index.
+    Exclude {
+        #[command(subcommand)]
+        command: ExcludeCommand,
+    },
+
+    /// Build and inspect the project code index.
+    /// Xây dựng và xem code index của project.
+    Index {
+        #[command(subcommand)]
+        command: IndexCommand,
+    },
+    /// Search indexed project files and symbols deterministically.
+    /// Tìm file và symbol đã index theo cách deterministic.
+    Search {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long = "path")]
+        path_prefix: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        include_related: bool,
+        #[arg(long)]
+        relation: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        related_limit: u32,
+        #[arg(long)]
+        include_non_resolved: bool,
+    },
+}
+
+/// Project code-index operations exposed by the CLI.
+/// Các thao tác code-index của project được expose qua CLI.
+#[derive(Debug, Subcommand)]
+pub enum IndexCommand {
+    /// Rebuild the project index.
+    /// Xây dựng lại index của project.
+    Rebuild {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        clean: bool,
+    },
+    /// Show index status.
+    /// Hiển thị trạng thái index.
+    Status {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+    /// List indexed files.
+    /// Liệt kê các file đã index.
+    Files {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+    },
+}
+
+/// Project exclusion operations exposed by the CLI.
+/// Các thao tác loại trừ của project được expose qua CLI.
+#[derive(Debug, Subcommand)]
+pub enum ExcludeCommand {
+    /// List excluded paths.
+    /// Liệt kê các path đang bị loại trừ.
+    List {
+        #[arg(long = "project-id")]
+        project_id: u64,
+    },
+    /// Add an excluded path pattern.
+    /// Thêm pattern path loại trừ.
+    Add {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        path: String,
+    },
+    /// Remove an excluded path pattern.
+    /// Xóa pattern path loại trừ.
+    Remove {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        path: String,
+    },
+    /// Clear all excluded paths after explicit confirmation.
+    /// Xóa toàn bộ path loại trừ sau khi xác nhận rõ ràng.
+    Clear {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// Project excerpt operations exposed by the CLI.
+/// Các thao tác excerpt của project được expose qua CLI.
+#[derive(Debug, Subcommand)]
+pub enum ExcerptCommand {
+    /// List configured excerpt patterns.
+    /// Liệt kê các pattern excerpt đã cấu hình.
+    List {
+        #[arg(long = "project-id")]
+        project_id: u64,
+    },
+    /// Add an excerpt pattern.
+    /// Thêm một pattern excerpt.
+    Add {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        pattern: String,
+    },
+    /// Remove an excerpt pattern.
+    /// Xóa một pattern excerpt.
+    Remove {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        pattern: String,
     },
 }
 

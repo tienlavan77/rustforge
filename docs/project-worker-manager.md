@@ -353,10 +353,10 @@ Các trường hợp cần kiểm tra:
 ## Trạng thái triển khai
 
 - [x] Phase 1 — Database, model, DTO, service và Project CRUD API đã hoàn thành.
-- [ ] Phase 2 — Worker subprocess
-- [ ] Phase 3 — File watcher
-- [ ] Phase 4 — Project API
-- [ ] Phase 5 — Lifecycle và test
+- [x] Phase 2 — Worker subprocess
+- [x] Phase 3 — File watcher đã hoàn thành
+- [x] Phase 4 — Project API đã hoàn thành
+- [x] Phase 5 — Lifecycle và test đã hoàn thành
 
 ## Các phase triển khai
 
@@ -369,36 +369,40 @@ Các trường hợp cần kiểm tra:
 - [x] Thêm model, DTO, repository và service cơ bản.
 - [x] Thêm Project CRUD API và integration test.
 
-### Phase 2 — Worker subprocess
+### Phase 2 — Worker subprocess — Hoàn thành
 
-- Thêm CLI command `worker`.
-- Worker đọc project theo ID.
-- Worker kiểm tra project path.
-- Worker cập nhật trạng thái lifecycle.
-- Server có thể start và stop worker.
+- [x] Thêm CLI command `worker`.
+- [x] Worker đọc project theo ID.
+- [x] Worker kiểm tra project path.
+- [x] Worker cập nhật trạng thái lifecycle.
+- [x] Server có thể start và stop worker.
 
-### Phase 3 — File watcher
+### Phase 3 — File watcher — Hoàn thành
 
-- Thêm crate `notify`.
-- Theo dõi recursive folder.
-- Chuẩn hóa file event.
-- Ghi event vào database.
-- Thêm event processor.
+- [x] Thêm crate `notify`.
+- [x] Theo dõi recursive folder.
+- [x] Chuẩn hóa file event.
+- [x] Ghi event/index job vào database.
+- [x] Hoàn tất nghiệm thu create/modify/delete, exclude và re-index liên tục.
+- [x] Kiểm tra rename event và checksum race.
+- [x] Deduplicate pending/processing event theo project/path.
+- [x] Chạy operational smoke project 10 sau thay đổi queue.
+- [x] Chốt báo cáo Phase 3 và chuyển sang Phase 4.
 
-### Phase 4 — Project API
+### Phase 4 — Project API — Hoàn thành
 
-- Thêm Project CRUD API.
-- Thêm activate/deactivate/restart API.
-- Thêm API xem worker status.
-- Gắn Authentication và RBAC Admin.
+- [x] Thêm Project CRUD API.
+- [x] Thêm activate/deactivate/restart API.
+- [x] Thêm API xem worker status.
+- [x] Gắn Authentication và RBAC Admin.
 
-### Phase 5 — Lifecycle và test
+### Phase 5 — Lifecycle và test — Hoàn thành
 
-- Graceful shutdown.
-- Heartbeat.
-- Xử lý worker chết.
-- Test integration với database thật.
-- Test nhiều project chạy song song.
+- [x] Graceful shutdown.
+- [x] Heartbeat.
+- [x] Xử lý worker chết/stale PID.
+- [x] Test integration với database thật.
+- [x] Test nhiều project chạy song song.
 
 ## Quyết định triển khai ban đầu
 
@@ -411,4 +415,4 @@ forgerust server
   -> forgerust worker --project-id 3
 ```
 
-Phase 1 project domain và CRUD đã hoàn thành. Bước tiếp theo là triển khai worker subprocess tối thiểu trước khi thêm logic xử lý file phức tạp.
+Phase 1, Phase 2 và Phase 3 đã hoàn thành. Bước tiếp theo là Phase 4 — Project API.

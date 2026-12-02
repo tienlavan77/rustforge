@@ -22,6 +22,15 @@ pub struct AuthSettings {
     pub refresh_token_ttl_secs: u64,
 }
 
+/// Configuration dedicated to isolated project worker subprocesses.
+/// Cấu hình riêng cho các subprocess worker project được cô lập.
+#[derive(Debug, Clone)]
+pub struct WorkerSettings {
+    pub max_connections: u32,
+    pub acquire_timeout_secs: u64,
+    pub max_active_workers: usize,
+}
+
 /// Cấu hình tổng thể của ứng dụng.
 /// Application-wide configuration.
 #[derive(Debug, Clone)]
@@ -32,6 +41,7 @@ pub struct Settings {
     pub log_level: String,
     pub database: DatabaseSettings,
     pub auth: AuthSettings,
+    pub worker: WorkerSettings,
 }
 
 /// Lỗi phát sinh trong quá trình đọc hoặc kiểm tra cấu hình.
@@ -115,6 +125,29 @@ impl Settings {
                 )
             })?;
 
+        let worker_max_connections = env::var("WORKER_DB_MAX_CONNECTIONS")
+            .unwrap_or_else(|_| "2".to_string())
+            .parse::<u32>()
+            .map_err(|_| {
+                SettingsError::new(
+                    "WORKER_DB_MAX_CONNECTIONS must be a positive integer.".to_string(),
+                )
+            })?;
+        let worker_acquire_timeout_secs = env::var("WORKER_DB_ACQUIRE_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "5".to_string())
+            .parse::<u64>()
+            .map_err(|_| {
+                SettingsError::new(
+                    "WORKER_DB_ACQUIRE_TIMEOUT_SECS must be a positive integer.".to_string(),
+                )
+            })?;
+        let max_active_workers = env::var("MAX_ACTIVE_WORKERS")
+            .unwrap_or_else(|_| "20".to_string())
+            .parse::<usize>()
+            .map_err(|_| {
+                SettingsError::new("MAX_ACTIVE_WORKERS must be a positive integer.".to_string())
+            })?;
+
         // Load JWT configuration.
         // Đọc cấu hình xác thực JWT.
         let jwt_secret = env::var("AUTH_JWT_SECRET")
@@ -160,6 +193,11 @@ impl Settings {
                 jwt_audience,
                 access_token_ttl_secs,
                 refresh_token_ttl_secs,
+            },
+            worker: WorkerSettings {
+                max_connections: worker_max_connections,
+                acquire_timeout_secs: worker_acquire_timeout_secs,
+                max_active_workers,
             },
         };
 
@@ -220,6 +258,15 @@ impl Settings {
         if self.database.acquire_timeout_secs == 0 {
             return Err(SettingsError::new(
                 "DB_ACQUIRE_TIMEOUT_SECS must be greater than 0.".to_string(),
+            ));
+        }
+
+        if self.worker.max_connections == 0
+            || self.worker.acquire_timeout_secs == 0
+            || self.worker.max_active_workers == 0
+        {
+            return Err(SettingsError::new(
+                "Worker connection and worker limit settings must be greater than 0.".to_string(),
             ));
         }
 

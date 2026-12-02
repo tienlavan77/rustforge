@@ -1,10 +1,15 @@
+//! Shared application services and database state passed to handlers.
+//! State database và các service dùng chung được truyền tới handler.
+
 use sqlx::MySqlPool;
 
 use crate::{
-    config::AuthSettings,
+    config::{AuthSettings, WorkerSettings},
     modules::{
-        appsettings::service::AppSettingService, auth::service::AuthService,
-        projects::service::ProjectService,
+        appsettings::service::AppSettingService,
+        auth::service::AuthService,
+        files::service::FileService,
+        projects::{service::ProjectService, worker_manager::WorkerManager},
     },
 };
 
@@ -24,21 +29,48 @@ pub struct AppState {
     /// Service for managing authentication.
     pub auth: AuthService,
     pub projects: ProjectService,
+
+    /// Service quản lý mọi thao tác file trong project root.
+    /// Shared service for all project-root filesystem operations.
+    pub files: FileService,
+    pub workers: WorkerManager,
 }
 
 impl AppState {
     /// Tạo application state từ database pool và cấu hình xác thực.
     /// Create application state from a database pool and authentication settings.
     pub fn new(db: MySqlPool, auth_settings: AuthSettings) -> Self {
+        Self::new_with_worker_settings(
+            db,
+            auth_settings,
+            WorkerSettings {
+                max_connections: 2,
+                acquire_timeout_secs: 5,
+                max_active_workers: 20,
+            },
+        )
+    }
+
+    /// Create application state using configured isolated-worker limits.
+    /// Tạo application state với giới hạn worker cô lập từ cấu hình.
+    pub fn new_with_worker_settings(
+        db: MySqlPool,
+        auth_settings: AuthSettings,
+        worker_settings: WorkerSettings,
+    ) -> Self {
         let app_settings = AppSettingService::new(db.clone());
         let auth = AuthService::new(db.clone(), auth_settings);
         let projects = ProjectService::new(db.clone());
+        let files = FileService::new(db.clone());
+        let workers = WorkerManager::new(db.clone(), worker_settings);
 
         Self {
             db,
             app_settings,
             auth,
             projects,
+            files,
+            workers,
         }
     }
 }

@@ -1,0 +1,377 @@
+//! Shared filesystem service for every ForgeRust project.
+//! Filesystem service dùng chung cho mọi project ForgeRust.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use sqlx::MySqlPool;
+use uuid::Uuid;
+
+use super::{
+    checksum,
+    error::FileServiceError,
+    excerpt,
+    model::{ExcerptPattern, FileContent, FileMetadata, FileWriteResult},
+    path_policy,
+};
+
+/// Shared service that confines all file operations to a project's root path.
+/// Service dùng chung giới hạn mọi thao tác file trong root của project.
+#[derive(Clone)]
+pub struct FileService {
+    pool: MySqlPool,
+}
+
+impl FileService {
+    /// Create a FileService backed by the project database pool.
+    /// Tạo FileService dùng database pool để tra cứu project.
+    pub fn new(pool: MySqlPool) -> Self {
+        Self { pool }
+    }
+
+    /// Read a project file and return its SHA-256 checksum.
+    /// Đọc file project và trả về checksum SHA-256.
+    pub async fn read_file(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<FileContent, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = path_policy::resolve(&root, relative_path)?;
+        let content = fs::read(&path)?;
+        Ok(FileContent {
+            path: relative_path.to_string(),
+            checksum: checksum::calculate(&content),
+            content,
+        })
+    }
+
+    /// Write a file atomically after validating its expected checksum.
+    /// Ghi file atomic sau khi kiểm tra expected checksum.
+    pub async fn write_file(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        content: &[u8],
+        expected_checksum: Option<&str>,
+    ) -> Result<FileWriteResult, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = path_policy::resolve(&root, relative_path)?;
+        if path.exists() {
+            let current = checksum::calculate(&fs::read(&path)?);
+            if expected_checksum != Some(current.as_str()) {
+                return Err(FileServiceError::ChecksumMismatch {
+                    expected: expected_checksum.unwrap_or_default().to_string(),
+                    actual: current,
+                });
+            }
+        } else if expected_checksum.is_some() {
+            return Err(FileServiceError::FileNotFound);
+        }
+        self.atomic_write(&path, content)?;
+        Ok(FileWriteResult {
+            path: relative_path.to_string(),
+            checksum: checksum::calculate(content),
+            bytes_written: content.len(),
+        })
+    }
+
+    /// Delete a project file after checksum and protected-path checks.
+    /// Xóa file project sau khi kiểm tra checksum và path được bảo vệ.
+    pub async fn delete_file(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        expected_checksum: &str,
+    ) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = path_policy::resolve(&root, relative_path)?;
+        path_policy::ensure_deletable(&root, &path)?;
+        let current = checksum::calculate(&fs::read(&path)?);
+        if current != expected_checksum {
+            return Err(FileServiceError::ChecksumMismatch {
+                expected: expected_checksum.to_string(),
+                actual: current,
+            });
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    /// Resolve a directory inside the project, allowing an empty path for the root.
+    /// Xác định thư mục trong project, cho phép đường dẫn rỗng để dùng root.
+    pub async fn directory_path(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<PathBuf, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let directory = if relative_path.is_empty() {
+            "."
+        } else {
+            relative_path
+        };
+        path_policy::resolve(&root, directory)
+    }
+
+    /// List entries inside the project; an empty directory path lists the root.
+    /// Liệt kê mục bên trong project; đường dẫn thư mục rỗng dùng root.
+    pub async fn list_directory(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<Vec<FileMetadata>, FileServiceError> {
+        let root = path_policy::resolve(&self.root(project_id).await?, ".")?;
+        let directory = if relative_path.is_empty() {
+            "."
+        } else {
+            relative_path
+        };
+        let path = path_policy::resolve(&root, directory)?;
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                Ok(FileMetadata {
+                    path: entry
+                        .path()
+                        .strip_prefix(&root)
+                        .unwrap_or(entry.path().as_path())
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    is_directory: metadata.is_dir(),
+                    size: metadata.len(),
+                    modified_at: metadata.modified().ok(),
+                })
+            })
+            .collect()
+    }
+
+    /// Recursively list files below a project-relative directory.
+    /// Liệt kê đệ quy các file bên dưới một thư mục tương đối của project.
+    pub async fn list_files_recursive(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<Vec<FileMetadata>, FileServiceError> {
+        let mut result = Vec::new();
+        let mut pending = vec![relative_path.to_string()];
+        while let Some(path) = pending.pop() {
+            for entry in self.list_directory(project_id, &path).await? {
+                if entry.is_directory {
+                    pending.push(entry.path.clone());
+                } else {
+                    result.push(entry);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Read and parse `.forgerust/excerpt`, returning an empty policy if absent.
+    /// Đọc và parse `.forgerust/excerpt`, trả policy rỗng nếu file chưa tồn tại.
+    pub async fn read_excerpt(
+        &self,
+        project_id: u64,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = root.join(".forgerust/excerpt");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        excerpt::parse(&fs::read_to_string(path)?)
+    }
+
+    /// Add a validated pattern to `.forgerust/excerpt` atomically.
+    /// Thêm pattern hợp lệ vào `.forgerust/excerpt` theo cách atomic.
+    pub async fn add_excerpt_pattern(
+        &self,
+        project_id: u64,
+        pattern: &str,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let validated = excerpt::validate(pattern)?;
+        let mut patterns = self.read_excerpt(project_id).await?;
+        if !patterns.iter().any(|item| item.pattern == validated) {
+            patterns.push(ExcerptPattern { pattern: validated });
+        }
+        self.write_excerpt(project_id, &patterns).await?;
+        Ok(patterns)
+    }
+
+    /// Remove a pattern from `.forgerust/excerpt` atomically.
+    /// Xóa pattern khỏi `.forgerust/excerpt` theo cách atomic.
+    pub async fn remove_excerpt_pattern(
+        &self,
+        project_id: u64,
+        pattern: &str,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let mut patterns = self.read_excerpt(project_id).await?;
+        patterns.retain(|item| item.pattern != pattern);
+        self.write_excerpt(project_id, &patterns).await?;
+        Ok(patterns)
+    }
+
+    /// Check whether a relative project path matches the current excerpt policy.
+    /// Kiểm tra relative path có khớp policy excerpt hiện tại hay không.
+    pub async fn path_matches_excerpt(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<bool, FileServiceError> {
+        let patterns = self.read_excerpt(project_id).await?;
+        Ok(excerpt::matches(&patterns, relative_path))
+    }
+
+    /// Read `.forgerust/excludes`, returning no patterns when absent.
+    /// Đọc `.forgerust/excludes`, trả danh sách rỗng nếu file chưa tồn tại.
+    pub async fn read_excludes(
+        &self,
+        project_id: u64,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        self.read_policy_file(project_id, "excludes").await
+    }
+
+    /// Add a validated watcher/index exclusion pattern atomically.
+    /// Thêm pattern loại trừ watcher/index hợp lệ theo cách atomic.
+    pub async fn add_exclude(
+        &self,
+        project_id: u64,
+        path: &str,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let pattern = excerpt::validate(path)?;
+        let mut patterns = self.read_excludes(project_id).await?;
+        if !patterns.iter().any(|item| item.pattern == pattern) {
+            patterns.push(ExcerptPattern { pattern });
+        }
+        self.write_policy_file(project_id, "excludes", &patterns)
+            .await?;
+        Ok(patterns)
+    }
+
+    /// Remove one watcher/index exclusion pattern atomically.
+    /// Xóa một pattern loại trừ watcher/index theo cách atomic.
+    pub async fn remove_exclude(
+        &self,
+        project_id: u64,
+        path: &str,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let mut patterns = self.read_excludes(project_id).await?;
+        patterns.retain(|item| item.pattern != path);
+        self.write_policy_file(project_id, "excludes", &patterns)
+            .await?;
+        Ok(patterns)
+    }
+
+    /// Clear all watcher/index exclusion patterns for one project.
+    /// Xóa toàn bộ pattern loại trừ watcher/index của một project.
+    pub async fn clear_excludes(&self, project_id: u64) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = root.join(".forgerust/excludes");
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Check whether a relative path matches the exclusion policy.
+    /// Kiểm tra relative path có khớp policy loại trừ hay không.
+    pub async fn path_matches_exclude(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<bool, FileServiceError> {
+        Ok(excerpt::matches(
+            &self.read_excludes(project_id).await?,
+            relative_path,
+        ))
+    }
+
+    /// Read and parse one fixed project policy file.
+    /// Đọc và parse một file policy project cố định.
+    async fn read_policy_file(
+        &self,
+        project_id: u64,
+        name: &str,
+    ) -> Result<Vec<ExcerptPattern>, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = root.join(".forgerust").join(name);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        excerpt::parse(&fs::read_to_string(path)?)
+    }
+
+    /// Write one project policy file atomically under `.forgerust`.
+    /// Ghi atomic một file policy project bên trong `.forgerust`.
+    async fn write_policy_file(
+        &self,
+        project_id: u64,
+        name: &str,
+        patterns: &[ExcerptPattern],
+    ) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        let directory = root.join(".forgerust");
+        fs::create_dir_all(&directory)?;
+        let content = patterns
+            .iter()
+            .map(|item| item.pattern.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        self.atomic_write(&directory.join(name), content.as_bytes())
+    }
+
+    /// Resolve a project root from the database.
+    /// Lấy root project từ database.
+    async fn root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {
+        let root: Option<String> =
+            sqlx::query_scalar("SELECT root_path FROM projects WHERE id = ? LIMIT 1")
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        root.map(PathBuf::from)
+            .ok_or(FileServiceError::ProjectNotFound)
+    }
+
+    /// Write the complete excerpt policy file atomically.
+    /// Ghi toàn bộ file policy excerpt theo cách atomic.
+    async fn write_excerpt(
+        &self,
+        project_id: u64,
+        patterns: &[ExcerptPattern],
+    ) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        let directory = root.join(".forgerust");
+        fs::create_dir_all(&directory)?;
+        let content = patterns
+            .iter()
+            .map(|item| item.pattern.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        self.atomic_write(&directory.join("excerpt"), content.as_bytes())
+    }
+
+    /// Atomically replace a file using a temporary file in the same directory.
+    /// Thay thế file atomic bằng file tạm trong cùng thư mục.
+    fn atomic_write(&self, path: &Path, content: &[u8]) -> Result<(), FileServiceError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| FileServiceError::InvalidRelativePath(path.display().to_string()))?;
+        fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!(".forgerust-file-{}.tmp", Uuid::new_v4()));
+        let result = (|| {
+            let mut file = File::create_new(&temporary)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)?;
+            Ok::<(), io::Error>(())
+        })();
+        let _ = fs::remove_file(&temporary);
+        result.map_err(FileServiceError::from)
+    }
+}

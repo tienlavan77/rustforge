@@ -1,0 +1,9 @@
+{
+  "id": 10,
+  "name": "ForgeRust",
+  "slug": "forgerust",
+  "root_path": "/home/data/sites/rust-programs/forgerust",
+  "git_repository_url": "https://github.com/tienlavan77/rustforge.git",
+  "description": "ForgeRust self-managed source project",
+  "language": "rust"
+}

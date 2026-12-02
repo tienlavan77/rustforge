@@ -10,6 +10,12 @@ pub async fn dispatch(command: CliCommand) {
                 std::process::exit(1);
             }
         }
+        CliCommand::Worker { project_id } => {
+            if let Err(error) = crate::cli::commands::worker::execute(project_id).await {
+                eprintln!("Worker command failed: {error}");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Server => {
             println!("Server command is not implemented yet.");
         }

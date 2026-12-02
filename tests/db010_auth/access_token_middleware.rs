@@ -1,3 +1,6 @@
+//! Authentication middleware integration against persisted role keys.
+//! Kiểm thử middleware xác thực với role key đã lưu trong database.
+
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -193,7 +196,7 @@ async fn access_token_authentication_middleware() {
             .unwrap()
             .starts_with("middleware_")
     );
-    assert_eq!(body["roles"], json!(["User"]));
+    assert_eq!(body["roles"], json!(["user"]));
 
     // 4. Không có token phải bị từ chối.
     // Missing token must be rejected.

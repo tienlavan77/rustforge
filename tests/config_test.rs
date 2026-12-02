@@ -1,4 +1,4 @@
-use forgerust::config::{AuthSettings, DatabaseSettings, Environment, Settings};
+use forgerust::config::{AuthSettings, DatabaseSettings, Environment, Settings, WorkerSettings};
 
 /// Kiểm tra khả năng parse các môi trường hợp lệ.
 /// Verify parsing of supported environments.
@@ -90,6 +90,11 @@ fn valid_settings() -> Settings {
             access_token_ttl_secs: 900,
             refresh_token_ttl_secs: 604800,
         },
+        worker: WorkerSettings {
+            max_connections: 2,
+            acquire_timeout_secs: 5,
+            max_active_workers: 20,
+        },
     }
 }
 
@@ -120,5 +125,17 @@ fn test_zero_database_timeout_is_rejected() {
     let mut settings = valid_settings();
     settings.database.acquire_timeout_secs = 0;
 
+    assert!(settings.validate().is_err());
+}
+
+/// Verify isolated worker settings are validated independently from server settings.
+/// Kiểm tra cấu hình worker cô lập được validate độc lập với cấu hình server.
+#[test]
+fn test_zero_worker_settings_are_rejected() {
+    let mut settings = valid_settings();
+    settings.worker.max_connections = 0;
+    assert!(settings.validate().is_err());
+    settings.worker.max_connections = 2;
+    settings.worker.max_active_workers = 0;
     assert!(settings.validate().is_err());
 }

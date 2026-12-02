@@ -1,8 +1,14 @@
+//! Shared HTTP application error mapping for API boundaries.
+//! Ánh xạ lỗi HTTP dùng chung cho các ranh giới API của ứng dụng.
+
 use axum::{
     Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+
+use crate::modules::code_index::error::CodeIndexError;
+use crate::modules::files::error::FileServiceError;
 
 use super::{error_code::ErrorCode, error_response::ErrorResponse};
 
@@ -67,9 +73,24 @@ impl AppError {
     }
 }
 
+impl std::fmt::Display for AppError {
+    /// Format the error for local logs and CLI diagnostics.
+    /// Định dạng lỗi cho log nội bộ và thông báo CLI.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InternalServerError(context) => formatter.write_str(context),
+            _ => formatter.write_str(&self.public_message()),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
 /// Chuyển AppError thành HTTP response.
 /// Convert AppError into an HTTP response.
 impl IntoResponse for AppError {
+    /// Return the public HTTP error and log internal details separately.
+    /// Trả lỗi HTTP công khai và ghi riêng chi tiết nội bộ.
     fn into_response(self) -> Response {
         // Ghi chi tiết lỗi nội bộ vào server log.
         // Log internal error details on the server.
@@ -91,8 +112,65 @@ impl IntoResponse for AppError {
 /// Chuyển lỗi I/O thành lỗi nội bộ của ứng dụng.
 /// Convert I/O errors into application internal errors.
 impl From<std::io::Error> for AppError {
+    /// Wrap I/O failures with their local diagnostic context.
+    /// Bọc lỗi I/O cùng thông tin chẩn đoán nội bộ.
     fn from(error: std::io::Error) -> Self {
         Self::InternalServerError(error.to_string())
+    }
+}
+
+/// Convert filesystem service errors into the application's HTTP error model.
+/// Chuyển lỗi filesystem service sang mô hình lỗi HTTP chung của ứng dụng.
+impl From<FileServiceError> for AppError {
+    /// Map filesystem safety and storage failures without exposing internal paths.
+    /// Ánh xạ lỗi an toàn filesystem và lưu trữ mà không làm lộ đường dẫn nội bộ.
+    fn from(error: FileServiceError) -> Self {
+        match error {
+            FileServiceError::ProjectNotFound | FileServiceError::FileNotFound => Self::NotFound,
+            FileServiceError::AbsolutePathNotAllowed
+            | FileServiceError::PathTraversalNotAllowed
+            | FileServiceError::InvalidRelativePath(_)
+            | FileServiceError::InvalidExcerptPattern(_) => {
+                Self::BadRequest("Invalid project file path or excerpt pattern".to_string())
+            }
+            FileServiceError::SymlinkOutsideProjectRoot
+            | FileServiceError::PermissionDenied
+            | FileServiceError::ProtectedPath(_) => Self::Forbidden,
+            FileServiceError::ChecksumMismatch { .. } => {
+                Self::Conflict("File checksum mismatch".to_string())
+            }
+            FileServiceError::AlreadyExists(_) => {
+                Self::Conflict("Project file already exists".to_string())
+            }
+            FileServiceError::ProjectRootMissing
+            | FileServiceError::Filesystem(_)
+            | FileServiceError::Database(_) => {
+                Self::InternalServerError("Project filesystem operation failed".to_string())
+            }
+        }
+    }
+}
+
+/// Convert code-index and graph failures into the shared HTTP error model.
+/// Chuyển lỗi code index và graph sang mô hình lỗi HTTP dùng chung.
+impl From<CodeIndexError> for AppError {
+    /// Map index failures to the common application error categories.
+    /// Ánh xạ lỗi index vào các nhóm lỗi ứng dụng dùng chung.
+    fn from(error: CodeIndexError) -> Self {
+        match error {
+            CodeIndexError::UnsupportedLanguage | CodeIndexError::InvalidSource(_) => {
+                Self::BadRequest("Unsupported or invalid source file".to_string())
+            }
+            CodeIndexError::ScopeViolation => Self::Forbidden,
+            CodeIndexError::FileService(message) => {
+                Self::InternalServerError(format!("Code index file operation failed: {message}"))
+            }
+            CodeIndexError::StaleSnapshot => Self::Conflict("Stale graph snapshot".into()),
+            CodeIndexError::LockContention(_, _) => Self::InternalServerError(error.to_string()),
+            CodeIndexError::Database(message) => Self::InternalServerError(format!(
+                "Code index database operation failed: {message}"
+            )),
+        }
     }
 }
 

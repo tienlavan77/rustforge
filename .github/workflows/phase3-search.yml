@@ -1,0 +1,81 @@
+name: ForgeRust Phase 3 Search Validation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'migrations/**'
+      - 'scripts/validate-search-phase3.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/phase3-search.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'migrations/**'
+      - 'scripts/validate-search-phase3.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/phase3-search.yml'
+
+jobs:
+  phase3-search:
+    name: Phase 3 search release gate
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: forgerust_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      DATABASE_URL: mysql://root:root@127.0.0.1:3306/forgerust_test
+      AUTH_JWT_SECRET: phase3-ci-secret-at-least-32-characters
+      AUTH_JWT_ISSUER: ForgeRust
+      AUTH_JWT_AUDIENCE: ForgeRust%20API
+      APP_ENV: test
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+      - name: Verify MariaDB readiness
+        env:
+          MYSQL_PWD: root
+        run: |
+          for attempt in $(seq 1 30); do
+            if mysqladmin ping --protocol=tcp --host=127.0.0.1 --port=3306 --user=root --silent; then
+              echo "MariaDB is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MariaDB readiness check failed" >&2
+          exit 1
+      - name: Validate Phase 3 search release
+        run: |
+          set -o pipefail
+          ./scripts/validate-search-phase3.sh 2>&1 | tee phase3-validation.log
+      - name: Upload redacted validation diagnostics
+        if: failure()
+        run: sed -E 's#(mysql|mariadb)://[^[:space:]]+#\1://[REDACTED]#g; s#(AUTH_JWT_SECRET|MYSQL_PWD)=[^[:space:]]+#\1=[REDACTED]#g' phase3-validation.log > phase3-validation-redacted.log
+      - name: Publish redacted validation diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-validation-diagnostics
+          path: phase3-validation-redacted.log
+          if-no-files-found: ignore

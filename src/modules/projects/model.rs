@@ -44,6 +44,20 @@ pub struct UpdateProject {
     pub language: Option<String>,
 }
 
+/// Worker status record returned by project worker APIs.
+/// Bản ghi trạng thái worker trả về bởi API worker của project.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ProjectWorker {
+    pub id: u64,
+    pub project_id: u64,
+    pub process_id: Option<u64>,
+    pub status: String,
+    pub started_at: Option<NaiveDateTime>,
+    pub stopped_at: Option<NaiveDateTime>,
+    pub last_heartbeat_at: Option<NaiveDateTime>,
+    pub error_message: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct CreateProjectInput {
     pub name: String,

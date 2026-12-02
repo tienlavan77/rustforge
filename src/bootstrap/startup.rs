@@ -40,7 +40,11 @@ pub async fn initialize() -> Result<(Settings, AppState), Box<dyn std::error::Er
     );
 
     // Create shared application state.
-    let app_state = AppState::new(database_pool, settings.auth.clone());
+    let app_state = AppState::new_with_worker_settings(
+        database_pool,
+        settings.auth.clone(),
+        settings.worker.clone(),
+    );
 
     Ok((settings, app_state))
 }
@@ -55,7 +59,7 @@ pub async fn run_server(
     let database_pool = app_state.db.clone();
 
     // Create HTTP router.
-    let app = create_router(app_state);
+    let app = create_router(app_state.clone());
 
     // Initialize TCP listener.
     let address = format!("{}:{}", settings.host, settings.port);
@@ -115,6 +119,10 @@ pub async fn run_server(
             }
         }
     };
+
+    // Stop child project workers before closing the shared server pool.
+    // Dừng các worker project con trước khi đóng pool dùng chung của server.
+    app_state.workers.stop_all().await;
 
     // Close database connection pool.
     tracing::info!("Closing database connection pool...");

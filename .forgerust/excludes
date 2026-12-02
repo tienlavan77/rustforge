@@ -1,0 +1,14 @@
+.agents
+.env
+.env.example
+.forgerust
+.git
+.gitignore
+ARCHITECTURE.md
+Cargo.lock
+Cargo.toml
+README.md
+STRUCTURE.md
+docs
+migrations
+

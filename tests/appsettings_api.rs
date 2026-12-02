@@ -3,10 +3,16 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode},
 };
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::mysql::MySqlPoolOptions;
-use std::env;
+use std::{
+    env,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 use forgerust::{
     app_state::AppState, config::AuthSettings, infrastructure::database::migration::run_migrations,
@@ -20,8 +26,12 @@ async fn send_request(
     method: Method,
     uri: &str,
     payload: Option<Value>,
+    token: Option<&str>,
 ) -> Response<Body> {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
 
     let body = match payload {
         Some(value) => {
@@ -34,6 +44,58 @@ async fn send_request(
     let request = builder.body(body).unwrap();
 
     app.clone().oneshot(request).await.unwrap()
+}
+
+#[derive(Serialize)]
+struct Claims {
+    sub: String,
+    jti: String,
+    iss: String,
+    aud: String,
+    iat: usize,
+    exp: usize,
+}
+
+/// Create an administrator token for protected AppSettings writes.
+/// Tạo token admin cho các thao tác ghi AppSettings được bảo vệ.
+async fn admin_token(pool: &sqlx::MySqlPool, settings: &AuthSettings) -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let user_id = sqlx::query(
+        "INSERT INTO users (username,email,password_hash,is_active) VALUES (?,?, 'integration',1)",
+    )
+    .bind(format!("appsettings_{suffix}"))
+    .bind(format!("{suffix}@example.test"))
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_id();
+    let role_id: u64 = sqlx::query_scalar("SELECT id FROM roles WHERE role_key='admin' LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_roles (user_id,role_id) VALUES (?,?)")
+        .bind(user_id)
+        .bind(role_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize;
+    encode(
+        &Header::new(Algorithm::HS256),
+        &Claims {
+            sub: user_id.to_string(),
+            jti: Uuid::new_v4().to_string(),
+            iss: settings.jwt_issuer.clone(),
+            aud: settings.jwt_audience.clone(),
+            iat: now,
+            exp: now + 900,
+        },
+        &EncodingKey::from_secret(settings.jwt_secret.as_bytes()),
+    )
+    .unwrap()
 }
 
 /// Đọc JSON từ HTTP response.
@@ -62,16 +124,15 @@ async fn appsettings_api_crud_operations() {
         .await
         .expect("Failed to run database migrations");
 
-    let app = create_router(AppState::new(
-        pool.clone(),
-        AuthSettings {
-            jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
-            jwt_issuer: "ForgeRust".to_string(),
-            jwt_audience: "ForgeRust API".to_string(),
-            access_token_ttl_secs: 900,
-            refresh_token_ttl_secs: 604800,
-        },
-    ));
+    let auth = AuthSettings {
+        jwt_secret: "test-secret-with-at-least-32-bytes".to_string(),
+        jwt_issuer: "ForgeRust".to_string(),
+        jwt_audience: "ForgeRust API".to_string(),
+        access_token_ttl_secs: 900,
+        refresh_token_ttl_secs: 604800,
+    };
+    let token = admin_token(&pool, &auth).await;
+    let app = create_router(AppState::new(pool.clone(), auth));
 
     let setting_key = format!("test.db009.api.{}", std::process::id());
 
@@ -96,6 +157,7 @@ async fn appsettings_api_crud_operations() {
             "description": "API integration test",
             "is_public": true
         })),
+        Some(&token),
     )
     .await;
 
@@ -118,6 +180,7 @@ async fn appsettings_api_crud_operations() {
             "value": "duplicate",
             "is_public": true
         })),
+        Some(&token),
     )
     .await;
 
@@ -133,6 +196,7 @@ async fn appsettings_api_crud_operations() {
             "setting_key": "",
             "value": "invalid"
         })),
+        Some(&token),
     )
     .await;
 
@@ -142,7 +206,7 @@ async fn appsettings_api_crud_operations() {
     // 4. GET BY KEY: Retrieve a public setting.
     let uri = format!("/api/settings/{setting_key}");
 
-    let response = send_request(&app, Method::GET, &uri, None).await;
+    let response = send_request(&app, Method::GET, &uri, None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -153,7 +217,7 @@ async fn appsettings_api_crud_operations() {
 
     // 5. GET LIST: Kiểm tra setting xuất hiện trong danh sách công khai.
     // 5. GET LIST: Verify the setting appears in the public list.
-    let response = send_request(&app, Method::GET, "/api/settings", None).await;
+    let response = send_request(&app, Method::GET, "/api/settings", None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::OK);
 
@@ -179,6 +243,7 @@ async fn appsettings_api_crud_operations() {
             "description": "Updated integration test",
             "is_public": false
         })),
+        Some(&token),
     )
     .await;
 
@@ -193,7 +258,7 @@ async fn appsettings_api_crud_operations() {
 
     // 7. PRIVATE: Không cho phép đọc setting riêng tư.
     // 7. PRIVATE: Prevent access to private settings.
-    let response = send_request(&app, Method::GET, &uri, None).await;
+    let response = send_request(&app, Method::GET, &uri, None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
@@ -211,6 +276,7 @@ async fn appsettings_api_crud_operations() {
             "description": null,
             "is_public": false
         })),
+        Some(&token),
     )
     .await;
 
@@ -218,19 +284,19 @@ async fn appsettings_api_crud_operations() {
 
     // 9. DELETE: Xóa setting.
     // 9. DELETE: Delete the setting.
-    let response = send_request(&app, Method::DELETE, &uri, None).await;
+    let response = send_request(&app, Method::DELETE, &uri, None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
     // 10. GET AFTER DELETE: Xác nhận setting đã bị xóa.
     // 10. GET AFTER DELETE: Verify the setting has been deleted.
-    let response = send_request(&app, Method::GET, &uri, None).await;
+    let response = send_request(&app, Method::GET, &uri, None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     // 11. DELETE NOT FOUND: Xóa lại key không tồn tại.
     // 11. DELETE NOT FOUND: Reject deletion of a missing key.
-    let response = send_request(&app, Method::DELETE, &uri, None).await;
+    let response = send_request(&app, Method::DELETE, &uri, None, Some(&token)).await;
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
