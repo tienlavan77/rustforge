@@ -32,6 +32,24 @@ impl FileService {
         Self { pool }
     }
 
+    /// Create the configured project root for a new project fixture or project lifecycle.
+    /// Tạo root project đã cấu hình cho fixture mới hoặc vòng đời project.
+    pub async fn create_project_root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {
+        let root = self.root(project_id).await?;
+        fs::create_dir_all(&root)?;
+        Ok(root)
+    }
+
+    /// Remove an empty or disposable project root through the filesystem boundary.
+    /// Xóa root project disposable qua boundary filesystem dùng chung.
+    pub async fn remove_project_root(&self, project_id: u64) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        if root.exists() {
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
     /// Read a project file and return its SHA-256 checksum.
     /// Đọc file project và trả về checksum SHA-256.
     pub async fn read_file(
@@ -59,6 +77,11 @@ impl FileService {
         expected_checksum: Option<&str>,
     ) -> Result<FileWriteResult, FileServiceError> {
         let root = self.root(project_id).await?;
+        if let Some(parent) = Path::new(relative_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(root.join(parent))?;
+            }
+        }
         let path = path_policy::resolve(&root, relative_path)?;
         if path.exists() {
             let current = checksum::calculate(&fs::read(&path)?);
