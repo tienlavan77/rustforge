@@ -334,6 +334,16 @@ pub async fn resolve_project_id_for_cli(
     resolve_project_id(None, pool, files).await
 }
 
+/// Resolve an explicitly selected project or the registered project at the current root.
+/// Resolve project được chọn hoặc project đăng ký tại root hiện tại.
+pub async fn resolve_project_id_for_option(
+    project_id: Option<u64>,
+    pool: &sqlx::MySqlPool,
+    files: &FileService,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    resolve_project_id(project_id, pool, files).await
+}
+
 /// Execute watcher/index exclusion management through FileService.
 /// Thực thi quản lý loại trừ watcher/index thông qua FileService.
 async fn execute_exclude(command: ExcludeCommand) -> Result<(), Box<dyn std::error::Error>> {

@@ -25,6 +25,12 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Initialize Git metadata for a registered project.
+    /// Khởi tạo metadata Git cho project đã đăng ký.
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
     /// Start the HTTP server.
     Server,
 
@@ -43,6 +49,30 @@ pub enum CliCommand {
 
     /// Display application version.
     Version,
+}
+
+/// Git lifecycle commands exposed by the ForgeRust CLI.
+/// Các command vòng đời Git được expose qua CLI ForgeRust.
+#[derive(Debug, Subcommand)]
+pub enum GitCommand {
+    /// Initialize project-local Git metadata without committing or pushing.
+    /// Khởi tạo metadata Git trong project mà không commit hoặc push.
+    Install {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long, default_value = "origin")]
+        remote_name: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -284,5 +314,27 @@ mod tests {
         .unwrap();
 
         assert!(matches!(cli.command, Some(CliCommand::Project { .. })));
+    }
+
+    /// Parse the project-local Git installation command and its safety flags.
+    /// Parse command cài Git trong project và các cờ an toàn.
+    #[test]
+    fn parse_git_install_command() {
+        let cli = Cli::try_parse_from([
+            "forgerust",
+            "git",
+            "install",
+            "--project-id",
+            "7",
+            "--remote",
+            "https://github.com/example/project.git",
+            "--branch",
+            "main",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+
+        assert!(matches!(cli.command, Some(CliCommand::Git { .. })));
     }
 }
