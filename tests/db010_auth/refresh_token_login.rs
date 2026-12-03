@@ -4,10 +4,8 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use forgerust::{
-    app_state::AppState,
-    config::AuthSettings,
-    modules::auth::refresh::hash_refresh_token,
-    server::router::create_router,
+    app_state::AppState, config::AuthSettings, modules::auth::refresh::hash_refresh_token,
+    modules::users::service::UserService, server::router::create_router,
 };
 use serde_json::{Value, json};
 use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
@@ -55,12 +53,7 @@ async fn create_test_app() -> TestApp {
 
 /// Gửi JSON request và đọc HTTP response.
 /// Send a JSON request and read the HTTP response.
-async fn send_json(
-    app: Router,
-    method: Method,
-    uri: &str,
-    payload: Value,
-) -> (StatusCode, Value) {
+async fn send_json(app: Router, method: Method, uri: &str, payload: Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
         .uri(uri)
@@ -104,11 +97,7 @@ async fn send_register(
 
 /// Gửi request đăng nhập.
 /// Send a login request.
-async fn send_login(
-    app: Router,
-    username: &str,
-    password: &str,
-) -> (StatusCode, Value) {
+async fn send_login(app: Router, username: &str, password: &str) -> (StatusCode, Value) {
     send_json(
         app,
         Method::POST,
@@ -117,6 +106,18 @@ async fn send_login(
             "username": username,
             "password": password
         }),
+    )
+    .await
+}
+
+/// Gửi request refresh token qua HTTP adapter production.
+/// Send a refresh-token request through the production HTTP adapter.
+async fn send_refresh(app: Router, refresh_token: &str) -> (StatusCode, Value) {
+    send_json(
+        app,
+        Method::POST,
+        "/api/auth/refresh",
+        json!({ "refresh_token": refresh_token }),
     )
     .await
 }
@@ -135,13 +136,11 @@ fn unique_credentials(prefix: &str) -> (String, String) {
 /// Đếm số refresh token của một user.
 /// Count refresh tokens belonging to a user.
 async fn refresh_token_count(pool: &MySqlPool, user_id: u64) -> i64 {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM refresh_tokens WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .expect("Could not count refresh tokens")
+    sqlx::query_scalar("SELECT COUNT(*) FROM refresh_tokens WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("Could not count refresh tokens")
 }
 
 /// Xóa refresh token, role assignment và user do test tạo.
@@ -186,8 +185,7 @@ async fn login_should_return_access_and_refresh_tokens() {
     let (username, email) = unique_credentials("login_refresh");
     let password = "StrongPassword123!";
 
-    let (register_status, _) =
-        send_register(test.app.clone(), &username, &email, password).await;
+    let (register_status, _) = send_register(test.app.clone(), &username, &email, password).await;
 
     assert_eq!(register_status, StatusCode::CREATED);
 
@@ -237,13 +235,12 @@ async fn login_should_store_only_refresh_token_hash() {
 
     let expected_hash = hash_refresh_token(raw_refresh_token);
 
-    let stored_hash: String = sqlx::query_scalar(
-        "SELECT token_hash FROM refresh_tokens WHERE user_id = ?",
-    )
-    .bind(user_id)
-    .fetch_one(&test.pool)
-    .await
-    .expect("Refresh token hash must be stored");
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT token_hash FROM refresh_tokens WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_one(&test.pool)
+            .await
+            .expect("Refresh token hash must be stored");
 
     assert_eq!(stored_hash, expected_hash);
     assert_ne!(stored_hash, raw_refresh_token);
@@ -258,20 +255,13 @@ async fn login_should_not_create_refresh_token_with_wrong_password() {
     let (username, email) = unique_credentials("login_refresh_wrong_password");
 
     let (register_status, register_body) =
-        send_register(
-            test.app.clone(),
-            &username,
-            &email,
-            "StrongPassword123!",
-        )
-        .await;
+        send_register(test.app.clone(), &username, &email, "StrongPassword123!").await;
 
     assert_eq!(register_status, StatusCode::CREATED);
 
     let user_id = register_body["id"].as_u64().unwrap();
 
-    let (status, _) =
-        send_login(test.app.clone(), &username, "WrongPassword123!").await;
+    let (status, _) = send_login(test.app.clone(), &username, "WrongPassword123!").await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(refresh_token_count(&test.pool, user_id).await, 0);
@@ -285,13 +275,7 @@ async fn login_should_not_create_refresh_token_for_inactive_user() {
     let (username, email) = unique_credentials("login_refresh_inactive");
 
     let (register_status, register_body) =
-        send_register(
-            test.app.clone(),
-            &username,
-            &email,
-            "StrongPassword123!",
-        )
-        .await;
+        send_register(test.app.clone(), &username, &email, "StrongPassword123!").await;
 
     assert_eq!(register_status, StatusCode::CREATED);
 
@@ -303,11 +287,69 @@ async fn login_should_not_create_refresh_token_for_inactive_user() {
         .await
         .expect("Could not deactivate test user");
 
-    let (status, _) =
-        send_login(test.app.clone(), &username, "StrongPassword123!").await;
+    let (status, _) = send_login(test.app.clone(), &username, "StrongPassword123!").await;
 
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(refresh_token_count(&test.pool, user_id).await, 0);
 
+    cleanup_user(&test.pool, &username).await;
+}
+
+/// Verify HTTP refresh-token reuse revokes the entire token family.
+/// Kiểm tra reuse refresh token qua HTTP thu hồi toàn bộ token family.
+#[tokio::test]
+async fn http_refresh_token_reuse_revokes_family() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("http_refresh_reuse");
+    let password = "StrongPassword123!";
+    let (_, register_body) = send_register(test.app.clone(), &username, &email, password).await;
+    let user_id = register_body["id"].as_u64().unwrap();
+    let (_, login_body) = send_login(test.app.clone(), &username, password).await;
+    let first = login_body["refresh_token"].as_str().unwrap().to_string();
+
+    let (rotated_status, rotated_body) = send_refresh(test.app.clone(), &first).await;
+    assert_eq!(rotated_status, StatusCode::OK);
+    let second = rotated_body["refresh_token"].as_str().unwrap().to_string();
+
+    let (reuse_status, _) = send_refresh(test.app.clone(), &first).await;
+    assert_eq!(reuse_status, StatusCode::UNAUTHORIZED);
+    let active_tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM refresh_tokens WHERE user_id=? AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(&test.pool)
+    .await
+    .unwrap();
+    assert_eq!(active_tokens, 0);
+    let (second_status, _) = send_refresh(test.app.clone(), &second).await;
+    assert_eq!(second_status, StatusCode::UNAUTHORIZED);
+    cleanup_user(&test.pool, &username).await;
+}
+
+/// Verify an inactive account cannot rotate an existing refresh token over HTTP.
+/// Kiểm tra tài khoản inactive không thể rotate refresh token qua HTTP.
+#[tokio::test]
+async fn http_refresh_rejects_inactive_user() {
+    let test = create_test_app().await;
+    let (username, email) = unique_credentials("http_refresh_inactive");
+    let password = "StrongPassword123!";
+    let (_, register_body) = send_register(test.app.clone(), &username, &email, password).await;
+    let user_id = register_body["id"].as_u64().unwrap();
+    let (_, login_body) = send_login(test.app.clone(), &username, password).await;
+    let refresh_token = login_body["refresh_token"].as_str().unwrap().to_string();
+    UserService::new(test.pool.clone())
+        .update_active_status(user_id, false)
+        .await
+        .unwrap();
+    let (status, _) = send_refresh(test.app.clone(), &refresh_token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let active_tokens: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM refresh_tokens WHERE user_id=? AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(&test.pool)
+    .await
+    .unwrap();
+    assert_eq!(active_tokens, 0);
     cleanup_user(&test.pool, &username).await;
 }

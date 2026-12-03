@@ -18,6 +18,7 @@ use crate::{
 pub struct IssuedRefreshToken {
     pub refresh_token: String,
     pub expires_in: u64,
+    pub user_id: u64,
 }
 
 /// Service xử lý vòng đời của refresh token.
@@ -79,6 +80,7 @@ impl RefreshTokenService {
         Ok(IssuedRefreshToken {
             refresh_token,
             expires_in: self.settings.refresh_token_ttl_secs,
+            user_id,
         })
     }
 
@@ -214,18 +216,19 @@ impl RefreshTokenService {
         })?;
 
         match rotation {
-            RefreshTokenRotation::Rotated(_) => Ok(IssuedRefreshToken {
+            RefreshTokenRotation::Rotated(rotated_token) => Ok(IssuedRefreshToken {
                 refresh_token: new_refresh_token,
                 expires_in: self.settings.refresh_token_ttl_secs,
+                user_id: rotated_token.user_id,
             }),
 
             // Token cũ bị sử dụng lại: repository đã thu hồi toàn bộ family.
             // Reused old token: repository has already revoked the entire family.
             RefreshTokenRotation::ReuseDetected => Err(AppError::Unauthorized),
 
-            RefreshTokenRotation::Expired | RefreshTokenRotation::NotFound => {
-                Err(AppError::Unauthorized)
-            }
+            RefreshTokenRotation::Expired
+            | RefreshTokenRotation::InactiveUser
+            | RefreshTokenRotation::NotFound => Err(AppError::Unauthorized),
         }
     }
 }

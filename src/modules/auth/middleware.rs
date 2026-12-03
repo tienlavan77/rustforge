@@ -4,11 +4,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
-use serde::Deserialize;
 use sqlx::MySqlPool;
 
-use crate::{app_state::AppState, config::AuthSettings};
+use crate::{app_state::AppState, config::AuthSettings, modules::auth::token::verify_access_token};
 
 /// Thông tin xác thực của user được gắn vào request.
 /// Authenticated user information attached to the request.
@@ -18,16 +16,6 @@ pub struct AuthenticatedUser {
     pub username: String,
     pub email: String,
     pub roles: Vec<String>,
-}
-
-/// JWT claims dùng để xác minh Access Token.
-/// JWT claims used to validate an Access Token.
-#[derive(Debug, Deserialize)]
-struct AccessTokenClaims {
-    sub: String,
-    iss: String,
-    aud: String,
-    exp: usize,
 }
 
 /// Xác thực Access Token và nạp thông tin user.
@@ -78,17 +66,8 @@ async fn authenticate_inner(
 
     // 2. Xác minh chữ ký và các JWT claims.
     // Verify JWT signature and claims.
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.set_issuer(&[settings.jwt_issuer.as_str()]);
-    validation.set_audience(&[settings.jwt_audience.as_str()]);
-    validation.validate_exp = true;
-
-    let claims = match decode::<AccessTokenClaims>(
-        access_token,
-        &DecodingKey::from_secret(settings.jwt_secret.as_bytes()),
-        &validation,
-    ) {
-        Ok(token) => token.claims,
+    let claims = match verify_access_token(access_token, &settings) {
+        Ok(claims) => claims,
         Err(_) => return unauthorized(),
     };
 

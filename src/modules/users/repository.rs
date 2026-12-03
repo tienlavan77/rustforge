@@ -99,6 +99,7 @@ impl UserRepository {
         id: u64,
         is_active: bool,
     ) -> Result<bool, sqlx::Error> {
+        let mut transaction = pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE users
@@ -108,8 +109,19 @@ impl UserRepository {
         )
         .bind(is_active)
         .bind(id)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await?;
+
+        if result.rows_affected() > 0 && !is_active {
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = UTC_TIMESTAMP(6) WHERE user_id = ? AND revoked_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        transaction.commit().await?;
 
         Ok(result.rows_affected() > 0)
     }

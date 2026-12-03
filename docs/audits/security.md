@@ -4,7 +4,7 @@
 >
 > Phạm vi: user, đăng ký, đăng nhập, password hashing, JWT access token, refresh token, logout, role/RBAC, middleware, migration và test liên quan.
 >
-> Trạng thái: audit read-only. Tài liệu này ghi nhận kết quả kiểm tra; chưa áp dụng remediation.
+> Trạng thái: remediation một phần đã triển khai và được kiểm thử qua production HTTP path; các giới hạn còn lại được ghi rõ bên dưới.
 
 ## 1. Tóm tắt
 
@@ -12,12 +12,12 @@ Audit phát hiện các vấn đề sau:
 
 | Mức độ | Vấn đề | Trạng thái |
 |---|---|---|
-| **HIGH** | Refresh-token reuse detection bị bypass trong HTTP refresh flow | Cần sửa |
-| **HIGH** | Login/register có nguy cơ DoS và brute-force do Argon2 không được giới hạn/offload | Cần sửa |
-| **MEDIUM** | User bị deactivate vẫn có thể rotate refresh token và tạo access token mới | Cần sửa |
-| **MEDIUM** | Logout chỉ revoke refresh token; access token cũ vẫn còn hiệu lực; middleware có validation không nhất quán | Cần sửa |
-| **MEDIUM** | Có thể enumerate username qua timing của Argon2 | Cần giảm thiểu |
-| **MEDIUM** | Migration chứa admin password hash cố định và cấp admin theo username | Cần thay đổi provisioning |
+| **HIGH** | Refresh-token reuse detection bị bypass trong HTTP refresh flow | Đã sửa và có HTTP test |
+| **HIGH** | Login/register có nguy cơ DoS và brute-force do Argon2 không được giới hạn/offload | Chưa sửa đầy đủ |
+| **MEDIUM** | User bị deactivate vẫn có thể rotate refresh token và tạo access token mới | Đã sửa và có HTTP test |
+| **MEDIUM** | Logout chỉ revoke refresh token; access token cũ vẫn còn hiệu lực; middleware có validation không nhất quán | Middleware đã dùng verifier chung; access-token revoke tức thời chưa triển khai |
+| **MEDIUM** | Có thể enumerate username qua timing của Argon2 | Chưa sửa |
+| **MEDIUM** | Migration chứa admin password hash cố định và cấp admin theo username | Chưa thay đổi provisioning |
 
 Không phát hiện SQL injection trực tiếp trong luồng auth. Các query auth được bind parameterized.
 
@@ -31,17 +31,16 @@ Không phát hiện SQL injection trực tiếp trong luồng auth. Các query a
 
 ### Mô tả
 
-`AuthService::refresh()` gọi `RefreshTokenService::validate()` trước khi gọi `rotate()`:
+Trước remediation, `AuthService::refresh()` gọi `validate()` trước `rotate()`. Flow hiện tại gọi atomic `rotate()` trực tiếp:
 
 ```rust
-let old_token = refresh_service.validate(&request.refresh_token).await?;
-let user_id = old_token.user_id;
 let new_refresh_token = refresh_service.rotate(&request.refresh_token).await?;
+let user_id = new_refresh_token.user_id;
 ```
 
 Trong `validate()`, token đã có `revoked_at` bị từ chối ngay. Trong khi đó logic phát hiện reuse và revoke toàn bộ token family lại nằm trong `rotate()`.
 
-Vì vậy, khi một refresh token cũ bị dùng lại qua `POST /api/auth/refresh`, request dừng ở `validate()` và phần revoke family trong `rotate()` không được chạy.
+Repository rotation khóa token cũ trong transaction; token revoked được nhận diện và toàn bộ family bị revoke trước khi trả lỗi.
 
 ### Kịch bản ảnh hưởng
 
@@ -50,13 +49,11 @@ Vì vậy, khi một refresh token cũ bị dùng lại qua `POST /api/auth/refr
 3. API trả `401` nhưng không revoke token family.
 4. Một token còn hoạt động trong family, chẳng hạn `R2`, vẫn có thể tiếp tục được sử dụng.
 
-### Khắc phục đề xuất
+### Trạng thái remediation
 
-- Không gọi `validate()` riêng trước `rotate()` trong HTTP refresh flow.
-- Để một operation transactionally atomic thực hiện kiểm tra, rotation và reuse detection.
-- Cho `rotate()` trả về `user_id` hoặc một struct chứa owner metadata khi rotation thành công.
-- Giữ hành vi revoke toàn bộ family khi token đã revoked bị reuse.
-- Thêm HTTP integration test:
+- HTTP flow không còn gọi `validate()` riêng; `rotate()` trả `user_id` sau transaction atomic.
+- Reuse vẫn revoke toàn bộ family.
+- Đã thêm HTTP integration test:
   - rotate `R1` thành `R2`;
   - gọi lại endpoint bằng `R1`;
   - assert `401`;
@@ -121,7 +118,7 @@ Một attacker có thể gửi nhiều request login/register đồng thời đ�
 
 Login mới và access-token middleware có kiểm tra `users.is_active`. Tuy nhiên refresh flow chỉ kiểm tra refresh token tồn tại, chưa revoked và chưa hết hạn. Rotation không kiểm tra trạng thái active của user.
 
-`update_active_status(id, false)` cũng chỉ cập nhật user, không revoke các refresh token hiện hành.
+`update_active_status(id, false)` hiện cập nhật user và revoke refresh tokens trong cùng transaction. Repository rotation cũng kiểm tra active user trước khi tạo token mới.
 
 ### Kịch bản ảnh hưởng
 
@@ -131,12 +128,12 @@ Login mới và access-token middleware có kiểm tra `users.is_active`. Tuy nh
 4. Attacker gọi `/api/auth/refresh`.
 5. Server tiếp tục cấp access token và refresh token mới.
 
-### Khắc phục đề xuất
+### Trạng thái remediation
 
-- Kiểm tra `users.is_active = 1` trong transaction refresh rotation.
-- Khi deactivate user, revoke toàn bộ refresh token trong cùng transaction.
-- Khi đổi password, cân nhắc revoke toàn bộ session hiện hành.
-- Thêm test chứng minh user inactive không thể refresh token.
+- Đã kiểm tra `users.is_active` trong transaction refresh rotation.
+- Đã revoke toàn bộ refresh token khi deactivate qua `UserService`/repository transaction.
+- Đã thêm HTTP test chứng minh inactive user không thể refresh.
+- Password-change session revocation vẫn là follow-up chưa triển khai.
 
 ## 5. MEDIUM — Logout không vô hiệu hóa access token ngay
 
@@ -152,17 +149,17 @@ Login mới và access-token middleware có kiểm tra `users.is_active`. Tuy nh
 
 Với cấu hình mặc định hiện tại, access token có thể còn hiệu lực khoảng 15 phút sau logout. Đây có thể là behavior chấp nhận được nếu được ghi rõ trong contract, nhưng không phải logout tức thời.
 
-Ngoài ra, middleware tự decode JWT thay vì dùng chung `verify_access_token()`:
+Trước remediation, middleware tự decode JWT thay vì dùng chung `verify_access_token()`:
 
 - `token.rs` đặt `validation.leeway = 0`;
 - middleware không đặt `leeway = 0`;
 - middleware không thực hiện đầy đủ kiểm tra `jti`, `iat` và quan hệ `exp > iat` như helper trong `token.rs`.
 
-Do đó validation giữa các code path không nhất quán và middleware có thể chấp nhận token hết hạn trong leeway mặc định của thư viện.
+Do đó validation trước remediation giữa các code path không nhất quán và middleware có thể chấp nhận token hết hạn trong leeway mặc định của thư viện. Hiện middleware đã chuyển sang verifier chung; logout access-token immediate revocation vẫn chưa triển khai.
 
-### Khắc phục đề xuất
+### Trạng thái remediation
 
-- Dùng chung `token::verify_access_token()` trong middleware, hoặc trích xuất một verifier duy nhất.
+- Middleware hiện dùng chung `token::verify_access_token()` với leeway bằng 0 và kiểm tra claims đầy đủ.
 - Đặt và kiểm thử rõ ràng expiration leeway.
 - Nếu logout phải vô hiệu hóa access token ngay, thêm một cơ chế như:
   - `users.tokens_valid_after` và kiểm tra với `claims.iat`; hoặc
@@ -226,28 +223,25 @@ Migration cấp admin dựa trên username cố định. Nếu registration publ
 - Registration response không trả `password_hash`.
 - Query auth dùng bind parameters.
 
-## 9. Thứ tự remediation đề xuất
+## 9. Trạng thái remediation còn lại
 
-### Ưu tiên 1
+### Đã hoàn tất
 
 1. Sửa refresh rotation flow để HTTP reuse detection hoạt động.
-2. Thêm HTTP integration test cho refresh-token reuse.
-3. Offload và giới hạn concurrency của Argon2.
-4. Thêm rate limiting cho login/register/refresh.
-5. Thêm password maximum length.
+2. Thêm HTTP integration test cho refresh-token reuse và inactive refresh.
+3. Kiểm tra middleware bằng verifier JWT chung.
+4. Thêm password minimum/maximum length validation.
 
-### Ưu tiên 2
+### Còn lại — chưa claim PASS
 
-6. Chặn refresh khi user inactive.
-7. Revoke refresh tokens khi deactivate hoặc đổi password.
-8. Dùng một verifier JWT duy nhất trong middleware.
-9. Chốt rõ logout có yêu cầu revoke access token tức thời hay không.
+1. Offload Argon2 và giới hạn concurrency.
+2. Rate limiting login/register/refresh.
+3. Timing mitigation cho username enumeration.
+4. Access-token immediate revocation contract.
+5. Loại bỏ fixed admin password hash và username-based provisioning.
+6. Revoke session khi password change.
 
-### Ưu tiên 3
-
-10. Giảm timing side-channel khi login.
-11. Loại bỏ admin password hash khỏi migration.
-12. Chuyển admin bootstrap sang flow riêng có kiểm soát.
+Các mục còn lại cần requirement hoặc hạ tầng/contract riêng; không được dùng các test mới để claim chúng đã hoàn tất.
 
 ## 10. Validation cần chạy sau remediation
 
@@ -282,3 +276,22 @@ Audit này tập trung vào code và migration auth/user hiện có. Chưa đán
 - secret rotation trong infrastructure;
 - password recovery/email verification vì chưa thấy production flow tương ứng;
 - multi-tenant membership ngoài role/project scope hiện có.
+
+## 12. Validation sau remediation
+
+Đã chạy:
+
+```text
+cargo fmt --check: PASS
+cargo check --all-targets: PASS
+cargo test --test db010_auth --no-fail-fast -- --test-threads=1: 23 passed
+```
+
+Các test mới đi qua HTTP router production path:
+
+```text
+http_refresh_token_reuse_revokes_family: PASS
+http_refresh_rejects_inactive_user: PASS
+```
+
+Chưa chạy full workspace/remote CI trong remediation này; không claim các gate đó là PASS.

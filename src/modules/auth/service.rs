@@ -25,6 +25,9 @@ pub struct AuthService {
     settings: AuthSettings,
 }
 
+const MIN_PASSWORD_BYTES: usize = 12;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
 impl AuthService {
     /// Khởi tạo AuthService với database pool và cấu hình JWT.
     /// Initialize AuthService with the database pool and JWT settings.
@@ -46,6 +49,9 @@ impl AuthService {
             return Err(AppError::BadRequest(
                 "Username and password cannot be empty".to_string(),
             ));
+        }
+        if request.password.len() > MAX_PASSWORD_BYTES {
+            return Err(AppError::BadRequest("Password is too long".to_string()));
         }
 
         // Tìm tài khoản theo username.
@@ -125,15 +131,11 @@ impl AuthService {
 
         let refresh_service = RefreshTokenService::new(self.pool.clone(), self.settings.clone());
 
-        // Validate the old refresh token to retrieve its owner.
-        // Xác thực refresh token cũ để lấy user_id.
-        let old_token = refresh_service.validate(&request.refresh_token).await?;
-
-        let user_id = old_token.user_id;
-
         // Rotate the old refresh token and issue a new one.
         // Thu hồi refresh token cũ và cấp refresh token mới.
         let new_refresh_token = refresh_service.rotate(&request.refresh_token).await?;
+
+        let user_id = new_refresh_token.user_id;
 
         // Generate a new access token for the same user.
         // Tạo access token mới cho cùng người dùng.
@@ -217,6 +219,14 @@ impl AuthService {
 
         if request.password.is_empty() {
             return Err(AppError::BadRequest("Password cannot be empty".to_string()));
+        }
+        if request.password.len() < MIN_PASSWORD_BYTES {
+            return Err(AppError::BadRequest(
+                "Password must be at least 12 bytes".to_string(),
+            ));
+        }
+        if request.password.len() > MAX_PASSWORD_BYTES {
+            return Err(AppError::BadRequest("Password is too long".to_string()));
         }
 
         if username.len() > 100 {

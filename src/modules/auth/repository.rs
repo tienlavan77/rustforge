@@ -10,6 +10,7 @@ pub enum RefreshTokenRotation {
     Rotated(RefreshToken),
     ReuseDetected,
     Expired,
+    InactiveUser,
     NotFound,
 }
 
@@ -110,6 +111,16 @@ impl RefreshTokenRepository {
             transaction.commit().await?;
             return Ok(RefreshTokenRotation::NotFound);
         };
+
+        let is_active: Option<bool> =
+            sqlx::query_scalar("SELECT is_active FROM users WHERE id = ? LIMIT 1")
+                .bind(old_token.user_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if is_active != Some(true) {
+            transaction.commit().await?;
+            return Ok(RefreshTokenRotation::InactiveUser);
+        }
 
         // Phát hiện token đã thu hồi được sử dụng lại.
         // Detect reuse of an already revoked token.
