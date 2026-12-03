@@ -14,6 +14,12 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Manage the skill catalog through shared ingest adapters.
+    /// Quản lý skill catalog qua adapter ingest dùng chung.
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
     /// Run an isolated worker for one project.
     /// Chạy worker được cô lập cho một project.
     Worker {
@@ -132,6 +138,8 @@ pub enum GitCommand {
         dry_run: bool,
         #[arg(long)]
         yes: bool,
+        #[arg(long)]
+        inspect_user_ssh: bool,
     },
 }
 
