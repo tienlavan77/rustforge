@@ -12,5 +12,6 @@ pub mod git;
 pub mod health;
 pub mod projects;
 pub mod roles;
+pub mod skills;
 pub mod tools;
 pub mod users;

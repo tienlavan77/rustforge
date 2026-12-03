@@ -9,6 +9,7 @@ use axum::{
 
 use crate::modules::code_index::error::CodeIndexError;
 use crate::modules::files::error::FileServiceError;
+use crate::modules::skills::error::SkillError;
 
 use super::{error_code::ErrorCode, error_response::ErrorResponse};
 
@@ -116,6 +117,33 @@ impl From<std::io::Error> for AppError {
     /// Bọc lỗi I/O cùng thông tin chẩn đoán nội bộ.
     fn from(error: std::io::Error) -> Self {
         Self::InternalServerError(error.to_string())
+    }
+}
+
+/// Map shared skill ingest failures to safe HTTP application errors.
+/// Ánh xạ lỗi ingest skill dùng chung thành lỗi HTTP an toàn.
+impl From<SkillError> for AppError {
+    fn from(error: SkillError) -> Self {
+        match error {
+            SkillError::InvalidMetadata(message) => Self::BadRequest(message),
+            SkillError::InvalidReferencePath => {
+                Self::BadRequest("Invalid skill reference path".into())
+            }
+            SkillError::SizeLimit => {
+                Self::BadRequest("Skill input exceeds the allowed size".into())
+            }
+            SkillError::ChecksumMismatch | SkillError::RevisionMismatch => {
+                Self::Conflict("Skill evidence is stale or mismatched".into())
+            }
+            SkillError::InvalidScope | SkillError::ProjectNotFound | SkillError::NotFound => {
+                Self::NotFound
+            }
+            SkillError::ScopeConflict => Self::Conflict("Skill scope conflict".into()),
+            SkillError::PathEscapesRoot => {
+                Self::BadRequest("Skill path escapes its allowed root".into())
+            }
+            _ => Self::InternalServerError(error.to_string()),
+        }
     }
 }
 

@@ -10,6 +10,12 @@ pub async fn dispatch(command: CliCommand) {
                 std::process::exit(1);
             }
         }
+        CliCommand::Skills { command } => {
+            if let Err(error) = crate::cli::commands::skills::execute(command).await {
+                eprintln!("Skills command failed: {error}");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Git { command } => {
             if let Err(error) = crate::cli::commands::git::execute(command).await {
                 eprintln!("Git command failed: {error}");

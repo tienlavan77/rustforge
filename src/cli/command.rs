@@ -51,6 +51,66 @@ pub enum CliCommand {
     Version,
 }
 
+/// Skill catalog commands exposed by the ForgeRust CLI.
+/// Các command catalog skill được expose qua CLI ForgeRust.
+#[derive(Debug, Subcommand)]
+pub enum SkillsCommand {
+    /// Search active skills through the shared search domain.
+    /// Tìm skill active qua domain search dùng chung.
+    Search {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan a project skill folder and optionally ingest discovered skills.
+    /// Quét thư mục skill của project và tùy chọn ingest các skill được phát hiện.
+    Scan {
+        #[arg(long)]
+        root: String,
+        #[arg(long, conflicts_with = "project_id")]
+        scope: Option<String>,
+        #[arg(long = "project-id", conflicts_with = "scope")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ingest one skill from stdin or a project file through the shared service.
+    /// Ingest một skill từ stdin hoặc file project qua service dùng chung.
+    Add {
+        #[arg(long, conflicts_with = "project_id")]
+        scope: Option<String>,
+        #[arg(long = "project-id", conflicts_with = "scope")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long, default_value = "1")]
+        version: String,
+        #[arg(long = "content-file")]
+        content_file: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Git lifecycle commands exposed by the ForgeRust CLI.
 /// Các command vòng đời Git được expose qua CLI ForgeRust.
 #[derive(Debug, Subcommand)]
