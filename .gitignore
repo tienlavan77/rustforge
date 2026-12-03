@@ -5,3 +5,6 @@
 
 .DS_Store
 ._*
+
+# Temporary external repositories and inspection workspaces
+.forgerust/tmp/
