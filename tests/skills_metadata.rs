@@ -97,7 +97,7 @@ async fn skills_metadata_scope_and_cascade() {
         repository::insert_skill(
             &pool,
             SkillScope::Global,
-            "coder",
+            &slug,
             "Duplicate",
             "",
             "x",
@@ -115,13 +115,13 @@ async fn skills_metadata_scope_and_cascade() {
         .await
         .unwrap();
     assert!(
-        repository::find_by_scope_slug_version(&pool, SkillScope::Project(a), "coder", "1")
+        repository::find_by_scope_slug_version(&pool, SkillScope::Project(a), &slug, "1")
             .await
             .unwrap()
             .is_none()
     );
     assert!(
-        repository::find_by_scope_slug_version(&pool, SkillScope::Global, "coder", "1")
+        repository::find_by_scope_slug_version(&pool, SkillScope::Global, &slug, "1")
             .await
             .unwrap()
             .is_some()
