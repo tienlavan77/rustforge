@@ -106,6 +106,7 @@ async fn index_job(
         }
     }
     let scanned = parse_scanned_file(registry, &job.path, content.checksum, &content.content)?;
+    tracing::debug!(project_id, path = %job.path, tests_count = scanned.parse_result.tests.len(), "Worker parsed source file");
     index_repository::replace_file(scope, pool, &scanned).await?;
     Ok(None)
 }

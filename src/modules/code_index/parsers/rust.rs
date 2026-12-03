@@ -78,9 +78,28 @@ fn test_candidate(item: &Item) -> Option<TestCandidate> {
         .attrs
         .iter()
         .any(|attribute| attribute.path().is_ident("test"));
-    is_test.then(|| TestCandidate {
+    if !is_test {
+        return None;
+    }
+    let target_hint = function.attrs.iter().find_map(|attribute| {
+        if !attribute.path().is_ident("forgerust_test") {
+            return None;
+        }
+        let syn::Meta::NameValue(value) = &attribute.meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(path),
+            ..
+        }) = &value.value
+        else {
+            return None;
+        };
+        Some(path.value())
+    });
+    Some(TestCandidate {
         name: function.sig.ident.to_string(),
-        target_hint: None,
+        target_hint,
         line: Some(function.sig.span().start().line as u32),
     })
 }

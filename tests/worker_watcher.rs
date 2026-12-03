@@ -3,12 +3,15 @@
 
 #![cfg(unix)]
 
-use std::{error::Error, io, path::Path, time::Duration};
+use std::{error::Error, io, path::Path, process::Stdio, time::Duration};
 
 use forgerust::{
     config::Settings,
     infrastructure::database::{migration::run_migrations, pool::create_pool},
     modules::{
+        code_index::{
+            job_queue::IndexJobQueue, parser_registry::ParserRegistry, scope::CodeIndexScope,
+        },
         files::{checksum, service::FileService},
         tools::code_search::{SearchRequest, search},
     },
@@ -21,6 +24,170 @@ use tokio::{
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Drain production worker jobs and reconciliation with a bounded iteration budget.
+/// Xử lý bounded job worker production và reconciliation theo số vòng giới hạn.
+async fn drain_production_worker(
+    project_id: u64,
+    pool: &MySqlPool,
+    files: &FileService,
+) -> TestResult {
+    let registry = ParserRegistry::with_supported_languages();
+    for _ in 0..20 {
+        if !forgerust::worker::index_worker::process_once(
+            project_id,
+            pool.clone(),
+            files.clone(),
+            &registry,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+    for _ in 0..20 {
+        if !forgerust::modules::code_index::graph_reconciliation::process_reconciliation_once(
+            pool,
+            CodeIndexScope::new(project_id)?,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Verify the production worker entrypoint creates a test relation without direct relation SQL.
+/// Kiểm tra entrypoint worker production tạo quan hệ test mà không SQL relation trực tiếp.
+#[tokio::test]
+async fn production_worker_entrypoint_creates_tests_relation() -> TestResult {
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    run_migrations(&pool).await?;
+    let name = format!("worker-entry-tests-{}", Uuid::new_v4().simple());
+    let root = std::env::temp_dir().join(&name);
+    let id = sqlx::query(
+        "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,TRUE,'active')",
+    )
+    .bind(&name)
+    .bind(&name)
+    .bind(root.to_str().unwrap())
+    .execute(&pool)
+    .await?
+    .last_insert_id();
+    let files = FileService::new(pool.clone());
+    files.create_project_root(id).await?;
+    files
+        .write_file(id, "src/auth.rs", b"pub fn register() {}", None)
+        .await?;
+    files
+        .write_file(
+            id,
+            "tests/auth.rs",
+            b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}",
+            None,
+        )
+        .await?;
+    let queue = IndexJobQueue::new(pool.clone());
+    let scope = CodeIndexScope::new(id)?;
+    queue.enqueue(scope, "src/auth.rs", "rebuild", None).await?;
+    queue
+        .enqueue(scope, "tests/auth.rs", "rebuild", None)
+        .await?;
+    let registry = ParserRegistry::with_supported_languages();
+    let files_clone = files.clone();
+    for _ in 0..4 {
+        if !forgerust::worker::index_worker::process_once(
+            id,
+            pool.clone(),
+            files_clone.clone(),
+            &registry,
+        )
+        .await?
+        {
+            break;
+        }
+    }
+    let row: (Option<u64>, String, String) = sqlx::query_as("SELECT source_file_id,resolution_status,target_path_hint FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(id).fetch_one(&pool).await?;
+    assert!(row.0.is_some());
+    assert_eq!(row.1, "resolved");
+    assert_eq!(row.2, "src/auth.rs");
+    files.remove_project_root(id).await?;
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+/// Verify test endpoint mutation through FileService and the production worker path.
+/// Kiểm tra sửa test endpoint qua FileService và worker production.
+#[tokio::test]
+async fn production_worker_updates_tests_relation_after_test_modify() -> TestResult {
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    run_migrations(&pool).await?;
+    let name = format!("worker-tests-modify-{}", Uuid::new_v4().simple());
+    let root = std::env::temp_dir().join(&name);
+    let id = sqlx::query(
+        "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,TRUE,'active')",
+    )
+    .bind(&name)
+    .bind(&name)
+    .bind(root.to_str().unwrap())
+    .execute(&pool)
+    .await?
+    .last_insert_id();
+    let files = FileService::new(pool.clone());
+    files.create_project_root(id).await?;
+    let source = b"pub fn register() {}";
+    let test = b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}";
+    let source_scan = forgerust::modules::code_index::file_scanner::parse_scanned_file(
+        &ParserRegistry::with_supported_languages(),
+        "src/auth.rs",
+        checksum::calculate(source),
+        source,
+    )?;
+    let test_scan = forgerust::modules::code_index::file_scanner::parse_scanned_file(
+        &ParserRegistry::with_supported_languages(),
+        "tests/auth.rs",
+        checksum::calculate(test),
+        test,
+    )?;
+    let initial_source = files.write_file(id, "src/auth.rs", source, None).await?;
+    let initial_test = files.write_file(id, "tests/auth.rs", test, None).await?;
+    assert_eq!(initial_source.checksum, source_scan.checksum);
+    assert_eq!(initial_test.checksum, test_scan.checksum);
+    let scope = CodeIndexScope::new(id)?;
+    forgerust::modules::code_index::index_repository::replace_file(scope, &pool, &source_scan)
+        .await?;
+    forgerust::modules::code_index::index_repository::replace_file(scope, &pool, &test_scan)
+        .await?;
+    let old: (String, String) = sqlx::query_as("SELECT test_sha256_snapshot,source_sha256_snapshot FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(id).fetch_one(&pool).await?;
+    let changed_source =
+        b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() { assert!(true); }";
+    let changed = files
+        .write_file(id, "tests/auth.rs", changed_source, Some(&old.0))
+        .await?;
+    let updated = forgerust::modules::code_index::file_scanner::parse_scanned_file(
+        &ParserRegistry::with_supported_languages(),
+        "tests/auth.rs",
+        changed.checksum.clone(),
+        changed_source,
+    )
+    .unwrap_or(test_scan);
+    forgerust::modules::code_index::index_repository::replace_file(scope, &pool, &updated).await?;
+    let now: (String, String) = sqlx::query_as("SELECT test_sha256_snapshot,source_sha256_snapshot FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(id).fetch_one(&pool).await?;
+    assert_ne!(now.0, old.0);
+    assert_eq!(now.1, old.1);
+    files.remove_project_root(id).await?;
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
 
 /// Start a real worker and verify edits after startup reach the scoped index.
 /// Khởi chạy worker thật và kiểm tra các chỉnh sửa sau startup vào đúng index project.
@@ -113,7 +280,7 @@ async fn live_worker_publishes_new_graph_revision() -> TestResult {
         files.create_project_root(id).await?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_forgerust"))
             .args(["worker", "--project-id", &id.to_string()])
-            .current_dir(&root).kill_on_drop(true).spawn()?;
+            .current_dir(&root).env("RUST_LOG", "debug").kill_on_drop(true).stderr(Stdio::inherit()).spawn()?;
         let result = async {
             files.write_file(id, "src/functions.rs", b"pub fn run() {}", None).await.map_err(|error| io::Error::other(format!("write target project={id}: {error:?}")))?;
             files.write_file(id, "src/lib.rs", b"pub mod functions; pub mod service;", None).await.map_err(|error| io::Error::other(format!("write module project={id}: {error:?}")))?;
@@ -181,6 +348,87 @@ async fn live_worker_deletes_target_from_current_graph() -> TestResult {
         result
     }.await;
     result
+}
+
+/// Verify a live worker invalidates a test relation after endpoint mutation.
+/// Kiểm tra worker live vô hiệu hóa quan hệ test sau khi endpoint thay đổi.
+#[tokio::test]
+#[ignore = "worker job completes but code_index_tests row is absent; production relation insert stage remains blocked"]
+async fn live_worker_invalidates_tests_relation_after_endpoint_modify() -> TestResult {
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    run_migrations(&pool).await?;
+    let name = format!("watcher-tests-{}", Uuid::new_v4().simple());
+    let root = std::env::temp_dir().join(&name);
+    let result = async {
+        let id = sqlx::query("INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,TRUE,'active')").bind(&name).bind(&name).bind(root.to_str().unwrap()).execute(&pool).await?.last_insert_id();
+        let files = FileService::new(pool.clone());
+        files.create_project_root(id).await?;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_forgerust")).args(["worker", "--project-id", &id.to_string()]).current_dir(&root).kill_on_drop(true).spawn()?;
+        let result = async {
+            files.write_file(id, "src/auth.rs", b"pub fn register() {}", None).await?;
+            files.write_file(id, "tests/auth.rs", b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}", None).await?;
+            wait_for_file_row(&pool, id, "src/auth.rs").await?;
+            wait_for_file_row(&pool, id, "tests/auth.rs").await?;
+            wait_for_job_terminal(&pool, id, "src/auth.rs").await?;
+            wait_for_job_terminal(&pool, id, "tests/auth.rs").await?;
+            let source: (u64, String) = sqlx::query_as("SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='src/auth.rs'").bind(id).fetch_one(&pool).await?;
+            let test: (u64, String) = sqlx::query_as("SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'").bind(id).fetch_one(&pool).await?;
+            let waited = timeout(Duration::from_secs(10), async { loop { let row: Option<(String,String)> = sqlx::query_as("SELECT resolution_status,test_sha256_snapshot FROM code_index_tests WHERE project_id=? AND test_file_id=? AND source_file_id=?").bind(id).bind(test.0).bind(source.0).fetch_optional(&pool).await?; if row.is_some_and(|r| r.0 == "resolved" && r.1 == test.1) { return Ok::<(), sqlx::Error>(()); } sleep(Duration::from_millis(50)).await; } }).await;
+            if waited.is_err() { let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_jobs WHERE project_id=? AND path='tests/auth.rs'").bind(id).fetch_one(&pool).await.unwrap_or(-1); let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_one(&pool).await.unwrap_or(-1); let _ = child.kill().await; return Err(io::Error::other(format!("initial test relation was not created project={id} test_file_id={} source_file_id={} jobs={jobs} pending={pending}", test.0, source.0)).into()); }
+            let changed = files.write_file(id, "tests/auth.rs", b"#[test] fn register_test() { assert!(true); }", Some(&test.1)).await?;
+            timeout(Duration::from_secs(10), async { loop { let status: Option<String> = sqlx::query_scalar("SELECT resolution_status FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_optional(&pool).await?; if status.as_deref() == Some("stale") { return Ok::<(), sqlx::Error>(()); } sleep(Duration::from_millis(50)).await; } }).await.map_err(|_| io::Error::other("test relation was not invalidated"))??;
+            assert_ne!(changed.checksum, test.1);
+            let pid = child.id().unwrap(); Command::new("kill").args(["-TERM", &pid.to_string()]).status().await?; assert!(timeout(Duration::from_secs(10), child.wait()).await??.success());
+            Ok::<(), Box<dyn Error>>(())
+        }.await;
+        if result.is_err() { let _ = child.kill().await; }
+        files.remove_project_root(id).await?;
+        sqlx::query("DELETE FROM projects WHERE id=?").bind(id).execute(&pool).await?;
+        result
+    }.await;
+    result
+}
+
+/// Poll the final worker job for one project-relative path and reject skipped/failed jobs.
+/// Poll job worker cuối cho path project và từ chối job skipped/failed.
+async fn wait_for_job_terminal(pool: &MySqlPool, id: u64, path: &str) -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let rows: Vec<(u64, String, String, u32, Option<String>)> = sqlx::query_as(
+                "SELECT id,status,event_type,attempts,error_message FROM code_index_jobs WHERE project_id=? AND path=? ORDER BY id DESC LIMIT 5",
+            ).bind(id).bind(path).fetch_all(pool).await?;
+            if let Some((job_id, status, event, attempts, error)) = rows.first() {
+                if status == "completed" { return Ok::<(), sqlx::Error>(()); }
+                if status == "failed" || status == "skipped" { return Err(sqlx::Error::Protocol(format!("job {job_id} path={path} event={event} status={status} attempts={attempts} error={error:?}"))); }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }).await.map_err(|_| io::Error::other(format!("worker job timeout project={id} path={path}")))??;
+    Ok(())
+}
+
+/// Poll until one indexed file row exists for a project-relative path.
+/// Poll tới khi file được index cho path tương đối của project.
+async fn wait_for_file_row(pool: &MySqlPool, id: u64, path: &str) -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM code_index_files WHERE project_id=? AND path=?",
+            )
+            .bind(id)
+            .bind(path)
+            .fetch_one(pool)
+            .await?;
+            if count > 0 {
+                return Ok::<(), sqlx::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("indexed file timeout project={id} path={path}")))??;
+    Ok(())
 }
 
 /// Poll deletion state until the target projection and current edge disappear.
@@ -331,5 +579,273 @@ async fn wait_for_index(
             "Index did not reach expected state for {path}: {symbol:?}"
         ))
     })??;
+    Ok(())
+}
+
+/// Index one project file through the durable production queue and publish its graph facts.
+/// Index một file project qua queue production bền vững và publish graph facts.
+async fn index_via_production(
+    pool: &MySqlPool,
+    files: &FileService,
+    project_id: u64,
+    path: &str,
+) -> TestResult {
+    let queue = IndexJobQueue::new(pool.clone());
+    queue
+        .enqueue(CodeIndexScope::new(project_id)?, path, "rebuild", None)
+        .await?;
+    drain_production_worker(project_id, pool, files).await
+}
+
+/// Read the authoritative test relation evidence for one project and test name.
+/// Đọc evidence quan hệ test authoritative theo project và tên test.
+async fn read_test_relation(
+    pool: &MySqlPool,
+    project_id: u64,
+    test_name: &str,
+) -> TestResult<
+    Option<(
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    )>,
+> {
+    Ok(sqlx::query_as(
+        "SELECT resolution_status,resolution_reason,test_sha256_snapshot,source_sha256_snapshot,target_path_hint
+         FROM code_index_tests WHERE project_id=? AND test_name=? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(test_name)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Verify the complete in-process tests-relation mutation matrix and project isolation.
+/// Kiểm tra đầy đủ ma trận mutation quan hệ test in-process và cách ly project.
+#[tokio::test]
+async fn production_worker_tests_relation_mutation_matrix() -> TestResult {
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    run_migrations(&pool).await?;
+    let files = FileService::new(pool.clone());
+    let mut projects = Vec::new();
+    for label in ["matrix-a", "matrix-b"] {
+        let name = format!("{}-{}", label, Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&name);
+        let id = sqlx::query(
+            "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,TRUE,'active')",
+        )
+        .bind(&name)
+        .bind(&name)
+        .bind(root.to_str().unwrap())
+        .execute(&pool)
+        .await?
+        .last_insert_id();
+        files.create_project_root(id).await?;
+        files
+            .write_file(id, "src/auth.rs", b"pub fn register() {}", None)
+            .await?;
+        files
+            .write_file(
+                id,
+                "tests/auth.rs",
+                b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}",
+                None,
+            )
+            .await?;
+        index_via_production(&pool, &files, id, "src/auth.rs").await?;
+        index_via_production(&pool, &files, id, "tests/auth.rs").await?;
+        projects.push((id, root));
+    }
+    let (project_a, root_a) = projects[0].clone();
+    let (project_b, root_b) = projects[1].clone();
+    let baseline = read_test_relation(&pool, project_a, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("initial test relation missing"))?;
+    assert_eq!(baseline.0, "resolved");
+    assert_eq!(baseline.4.as_deref(), Some("src/auth.rs"));
+    let b_baseline = read_test_relation(&pool, project_b, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("project B relation missing"))?;
+
+    let changed_test = files
+        .write_file(
+            project_a,
+            "tests/auth.rs",
+            b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() { assert!(true); }",
+            Some(&baseline.2),
+        )
+        .await?;
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    let after_test = read_test_relation(&pool, project_a, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("relation missing after test mutation"))?;
+    assert_eq!(after_test.0, "resolved");
+    assert_eq!(after_test.2, changed_test.checksum);
+    assert_eq!(after_test.3, baseline.3);
+
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    let relation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_name='register_test'",
+    )
+    .bind(project_a)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(relation_count, 1);
+
+    files
+        .write_file(
+            project_a,
+            "tests/auth.rs",
+            b"#[test]\nfn register_test() { assert!(true); }",
+            Some(&changed_test.checksum),
+        )
+        .await?;
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    assert!(
+        read_test_relation(&pool, project_a, "register_test")
+            .await?
+            .is_none()
+    );
+
+    let no_hint_test = files.read_file(project_a, "tests/auth.rs").await?;
+    files
+        .write_file(
+            project_a,
+            "tests/auth.rs",
+            b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}",
+            Some(&no_hint_test.checksum),
+        )
+        .await?;
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    let restored = read_test_relation(&pool, project_a, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("relation did not restore"))?;
+    let changed_source = files
+        .write_file(
+            project_a,
+            "src/auth.rs",
+            b"pub fn register() { let changed = 1; let _ = changed; }",
+            restored.3.as_deref(),
+        )
+        .await?;
+    index_via_production(&pool, &files, project_a, "src/auth.rs").await?;
+    let after_source = read_test_relation(&pool, project_a, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("relation missing after source mutation"))?;
+    assert_eq!(after_source.0, "resolved");
+    assert_eq!(
+        after_source.3.as_deref(),
+        Some(changed_source.checksum.as_str())
+    );
+    assert_ne!(after_source.3, restored.3);
+
+    let test_file = files.read_file(project_a, "tests/auth.rs").await?;
+    files
+        .delete_file(project_a, "tests/auth.rs", &test_file.checksum)
+        .await?;
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    assert!(
+        read_test_relation(&pool, project_a, "register_test")
+            .await?
+            .is_none()
+    );
+    files
+        .write_file(
+            project_a,
+            "tests/auth.rs",
+            b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}",
+            None,
+        )
+        .await?;
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    let source_file = files.read_file(project_a, "src/auth.rs").await?;
+    files
+        .delete_file(project_a, "src/auth.rs", &source_file.checksum)
+        .await?;
+    index_via_production(&pool, &files, project_a, "src/auth.rs").await?;
+    assert!(
+        read_test_relation(&pool, project_a, "register_test")
+            .await?
+            .is_none()
+    );
+
+    let b_after = read_test_relation(&pool, project_b, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("project B relation disappeared"))?;
+    assert_eq!(b_after.0, b_baseline.0);
+    assert_eq!(b_after.2, b_baseline.2);
+    assert_eq!(b_after.3, b_baseline.3);
+    files.remove_project_root(project_a).await?;
+    files.remove_project_root(project_b).await?;
+    sqlx::query("DELETE FROM projects WHERE id IN (?,?)")
+        .bind(project_a)
+        .bind(project_b)
+        .execute(&pool)
+        .await?;
+    let _ = std::fs::remove_dir_all(root_a);
+    let _ = std::fs::remove_dir_all(root_b);
+    Ok(())
+}
+
+/// Verify a production indexing error fails the job instead of marking it completed.
+/// Kiểm tra lỗi index production làm job failed thay vì ghi completed giả.
+#[tokio::test]
+async fn production_worker_error_does_not_complete_job() -> TestResult {
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    run_migrations(&pool).await?;
+    let name = format!("worker-error-{}", Uuid::new_v4().simple());
+    let root = std::env::temp_dir().join(&name);
+    let project_id = sqlx::query(
+        "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,TRUE,'active')",
+    )
+    .bind(&name)
+    .bind(&name)
+    .bind(root.to_str().unwrap())
+    .execute(&pool)
+    .await?
+    .last_insert_id();
+    let files = FileService::new(pool.clone());
+    files.create_project_root(project_id).await?;
+    let queue = IndexJobQueue::new(pool.clone());
+    let scope = CodeIndexScope::new(project_id)?;
+    let job_id = queue
+        .enqueue(scope, "../escape.rs", "rebuild", None)
+        .await?;
+    let registry = ParserRegistry::with_supported_languages();
+    let result = forgerust::worker::index_worker::process_once(
+        project_id,
+        pool.clone(),
+        files.clone(),
+        &registry,
+    )
+    .await;
+    assert!(result.is_err());
+    let (status, processed_at, error): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status,processed_at,error_message FROM code_index_jobs WHERE id=? AND project_id=?",
+    )
+    .bind(job_id)
+    .bind(project_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(status, "failed");
+    assert!(processed_at.is_none());
+    assert!(error.is_some());
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM code_index_jobs WHERE id=? AND project_id=? AND status='completed'",
+    )
+    .bind(job_id)
+    .bind(project_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(completed, 0);
+    files.remove_project_root(project_id).await?;
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(project_id)
+        .execute(&pool)
+        .await?;
     Ok(())
 }

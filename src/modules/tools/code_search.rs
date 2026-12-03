@@ -253,7 +253,7 @@ fn validate(request: &SearchRequest) -> Result<(), CodeIndexError> {
     if request.relation.as_deref().is_some_and(|relation| {
         !matches!(
             relation,
-            "imports" | "dependencies" | "calls" | "references"
+            "imports" | "dependencies" | "calls" | "references" | "tests"
         )
     }) {
         return Err(CodeIndexError::InvalidSource(

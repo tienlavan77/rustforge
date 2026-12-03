@@ -812,3 +812,391 @@ async fn multi_relation_edges_are_preserved_and_stable() {
         .await
         .unwrap();
 }
+
+/// Verify test-file to source-file relations expose current checksum/version evidence.
+/// Kiểm tra quan hệ test-file tới source-file trả evidence checksum/version hiện hành.
+#[tokio::test]
+async fn tests_relation_returns_authoritative_direction_and_scope() {
+    let pool = create_pool(&Settings::from_env().unwrap().database)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let scope = project(&pool).await;
+    index(&pool, scope, "src/auth.rs", b"pub fn register() {}").await;
+    index(
+        &pool,
+        scope,
+        "tests/auth.rs",
+        b"#[test] fn register_test() {}",
+    )
+    .await;
+    let source_id: u64 = sqlx::query_scalar(
+        "SELECT id FROM code_index_files WHERE project_id=? AND path='src/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let test_id: u64 = sqlx::query_scalar(
+        "SELECT id FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let source_sha: String = sqlx::query_scalar("SELECT sha256 FROM code_index_files WHERE id=?")
+        .bind(source_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let test_sha: String = sqlx::query_scalar("SELECT sha256 FROM code_index_files WHERE id=?")
+        .bind(test_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let index_version: u64 =
+        sqlx::query_scalar("SELECT index_version FROM code_index_metadata WHERE project_id=?")
+            .bind(scope.project_id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE code_index_metadata SET status='ready',graph_index_version=index_version,graph_version=1 WHERE project_id=?").bind(scope.project_id()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO code_index_tests (project_id,test_file_id,source_file_id,test_name,resolution_status,test_sha256_snapshot,source_sha256_snapshot,index_version,graph_version) VALUES (?,?,?,?,?,?,?,?,?)")
+        .bind(scope.project_id()).bind(test_id).bind(source_id).bind("register_test").bind("resolved").bind(&test_sha).bind(&source_sha).bind(index_version).bind(1_u64).execute(&pool).await.unwrap();
+    let response = search(
+        &pool,
+        SearchRequest {
+            project_id: scope.project_id(),
+            query: "register".into(),
+            language: None,
+            path_prefix: None,
+            kind: None,
+            limit: 10,
+            include_related: true,
+            relation: Some("tests".into()),
+            related_limit: 10,
+            include_non_resolved: false,
+        },
+    )
+    .await
+    .unwrap();
+    let related = response
+        .results
+        .iter()
+        .find(|r| r.path == "src/auth.rs")
+        .unwrap()
+        .related
+        .iter()
+        .find(|r| r.relation == "tests")
+        .unwrap();
+    assert_eq!(related.path.as_deref(), Some("tests/auth.rs"));
+    assert_eq!(related.resolution_status, "resolved");
+    assert_eq!(related.source_sha256.as_deref(), Some(test_sha.as_str()));
+    assert_eq!(related.target_sha256.as_deref(), Some(source_sha.as_str()));
+    assert_eq!(related.index_version, Some(index_version));
+    assert_eq!(related.graph_version, Some(1));
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(scope.project_id())
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify production replace_file creates test relations in both file ordering modes.
+/// Kiểm tra replace_file production tạo quan hệ test ở cả hai thứ tự file.
+#[tokio::test]
+async fn production_replace_file_creates_tests_relation_in_both_orders() {
+    let pool = create_pool(&Settings::from_env().unwrap().database)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    for source_first in [true, false] {
+        let scope = project(&pool).await;
+        let source = b"pub fn register() {}";
+        let test = b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}";
+        let source_scan = parse_scanned_file(
+            &ParserRegistry::with_supported_languages(),
+            "src/auth.rs",
+            checksum::calculate(source),
+            source,
+        )
+        .unwrap();
+        let test_scan = parse_scanned_file(
+            &ParserRegistry::with_supported_languages(),
+            "tests/auth.rs",
+            checksum::calculate(test),
+            test,
+        )
+        .unwrap();
+        assert_eq!(test_scan.parse_result.tests.len(), 1);
+        if source_first {
+            replace_file(scope, &pool, &source_scan).await.unwrap();
+            replace_file(scope, &pool, &test_scan).await.unwrap();
+        } else {
+            replace_file(scope, &pool, &test_scan).await.unwrap();
+            replace_file(scope, &pool, &source_scan).await.unwrap();
+        }
+        let row: (u64, Option<u64>, String, String) = sqlx::query_as("SELECT id,source_file_id,resolution_status,target_path_hint FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(scope.project_id()).fetch_one(&pool).await.unwrap();
+        assert!(row.0 > 0);
+        assert!(row.1.is_some());
+        assert_eq!(row.2, "resolved");
+        if !source_first {
+            replace_file(scope, &pool, &source_scan).await.unwrap();
+            let resolved: (Option<u64>, String) = sqlx::query_as("SELECT source_file_id,resolution_status FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(scope.project_id()).fetch_one(&pool).await.unwrap();
+            assert!(resolved.0.is_some());
+            assert_eq!(resolved.1, "resolved");
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(scope.project_id()).fetch_one(&pool).await.unwrap();
+        replace_file(scope, &pool, &test_scan).await.unwrap();
+        let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(scope.project_id()).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, count_after);
+        sqlx::query("DELETE FROM projects WHERE id=?")
+            .bind(scope.project_id())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Verify the Rust parser preserves the authoritative test target hint.
+/// Kiểm tra parser Rust giữ target hint authoritative của test.
+#[test]
+fn rust_test_parser_preserves_target_hint() {
+    let source = b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}";
+    let scanned = parse_scanned_file(
+        &ParserRegistry::with_supported_languages(),
+        "tests/auth.rs",
+        checksum::calculate(source),
+        source,
+    )
+    .unwrap();
+    assert_eq!(scanned.parse_result.tests.len(), 1);
+    assert_eq!(scanned.parse_result.tests[0].name, "register_test");
+    assert_eq!(
+        scanned.parse_result.tests[0].target_hint.as_deref(),
+        Some("src/auth.rs")
+    );
+}
+
+/// Verify a stale test checksum is excluded from exact related search.
+/// Kiểm tra checksum test cũ bị loại khỏi related search exact.
+#[tokio::test]
+async fn tests_relation_rejects_stale_test_checksum() {
+    let pool = create_pool(&Settings::from_env().unwrap().database)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let scope = project(&pool).await;
+    index(&pool, scope, "src/auth.rs", b"pub fn register() {}").await;
+    index(
+        &pool,
+        scope,
+        "tests/auth.rs",
+        b"#[test] fn register_test() {}",
+    )
+    .await;
+    let source: (u64, String) = sqlx::query_as(
+        "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='src/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let test: (u64, String) = sqlx::query_as(
+        "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let version: u64 =
+        sqlx::query_scalar("SELECT index_version FROM code_index_metadata WHERE project_id=?")
+            .bind(scope.project_id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE code_index_metadata SET status='ready',graph_index_version=index_version,graph_version=1 WHERE project_id=?").bind(scope.project_id()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO code_index_tests(project_id,test_file_id,source_file_id,test_name,resolution_status,test_sha256_snapshot,source_sha256_snapshot,index_version,graph_version) VALUES (?,?,?,?,?,?,?,?,?)").bind(scope.project_id()).bind(test.0).bind(source.0).bind("register_test").bind("resolved").bind("sha256:stale").bind(&source.1).bind(version).bind(1_u64).execute(&pool).await.unwrap();
+    let response = search(
+        &pool,
+        SearchRequest {
+            project_id: scope.project_id(),
+            query: "register".into(),
+            language: None,
+            path_prefix: None,
+            kind: None,
+            limit: 10,
+            include_related: true,
+            relation: Some("tests".into()),
+            related_limit: 10,
+            include_non_resolved: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        response
+            .results
+            .iter()
+            .flat_map(|r| &r.related)
+            .all(|edge| edge.relation != "tests")
+    );
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(scope.project_id())
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify a stale source checksum is excluded from exact related search.
+/// Kiểm tra checksum source cũ bị loại khỏi related search exact.
+#[tokio::test]
+async fn tests_relation_rejects_stale_source_checksum() {
+    let pool = create_pool(&Settings::from_env().unwrap().database)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let scope = project(&pool).await;
+    index(&pool, scope, "src/auth.rs", b"pub fn register() {}").await;
+    index(
+        &pool,
+        scope,
+        "tests/auth.rs",
+        b"#[test] fn register_test() {}",
+    )
+    .await;
+    let source: (u64, String) = sqlx::query_as(
+        "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='src/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let test: (u64, String) = sqlx::query_as(
+        "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'",
+    )
+    .bind(scope.project_id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let version: u64 =
+        sqlx::query_scalar("SELECT index_version FROM code_index_metadata WHERE project_id=?")
+            .bind(scope.project_id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE code_index_metadata SET status='ready',graph_index_version=index_version,graph_version=1 WHERE project_id=?").bind(scope.project_id()).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO code_index_tests(project_id,test_file_id,source_file_id,test_name,resolution_status,test_sha256_snapshot,source_sha256_snapshot,index_version,graph_version) VALUES (?,?,?,?,?,?,?,?,?)").bind(scope.project_id()).bind(test.0).bind(source.0).bind("register_test").bind("resolved").bind(&test.1).bind("sha256:stale").bind(version).bind(1_u64).execute(&pool).await.unwrap();
+    let response = search(
+        &pool,
+        SearchRequest {
+            project_id: scope.project_id(),
+            query: "register".into(),
+            language: None,
+            path_prefix: None,
+            kind: None,
+            limit: 10,
+            include_related: true,
+            relation: Some("tests".into()),
+            related_limit: 10,
+            include_non_resolved: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        response
+            .results
+            .iter()
+            .flat_map(|r| &r.related)
+            .all(|edge| edge.relation != "tests")
+    );
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(scope.project_id())
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify deleting either endpoint removes a test relation from current results.
+/// Kiểm tra xóa một trong hai endpoint loại quan hệ test khỏi kết quả current.
+#[tokio::test]
+async fn tests_relation_disappears_after_endpoint_delete() {
+    let pool = create_pool(&Settings::from_env().unwrap().database)
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    for delete_test in [true, false] {
+        let scope = project(&pool).await;
+        index(&pool, scope, "src/auth.rs", b"pub fn register() {}").await;
+        index(
+            &pool,
+            scope,
+            "tests/auth.rs",
+            b"#[test] fn register_test() {}",
+        )
+        .await;
+        let source: (u64, String) = sqlx::query_as(
+            "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='src/auth.rs'",
+        )
+        .bind(scope.project_id())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let test: (u64, String) = sqlx::query_as(
+            "SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'",
+        )
+        .bind(scope.project_id())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let version: u64 =
+            sqlx::query_scalar("SELECT index_version FROM code_index_metadata WHERE project_id=?")
+                .bind(scope.project_id())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE code_index_metadata SET status='ready',graph_index_version=index_version,graph_version=1 WHERE project_id=?").bind(scope.project_id()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO code_index_tests(project_id,test_file_id,source_file_id,test_name,resolution_status,test_sha256_snapshot,source_sha256_snapshot,index_version,graph_version) VALUES (?,?,?,?,?,?,?,?,?)").bind(scope.project_id()).bind(test.0).bind(source.0).bind("register_test").bind("resolved").bind(&test.1).bind(&source.1).bind(version).bind(1_u64).execute(&pool).await.unwrap();
+        let path = if delete_test {
+            "tests/auth.rs"
+        } else {
+            "src/auth.rs"
+        };
+        sqlx::query("DELETE FROM code_index_files WHERE project_id=? AND path=?")
+            .bind(scope.project_id())
+            .bind(path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = search(
+            &pool,
+            SearchRequest {
+                project_id: scope.project_id(),
+                query: "register".into(),
+                language: None,
+                path_prefix: None,
+                kind: None,
+                limit: 10,
+                include_related: true,
+                relation: Some("tests".into()),
+                related_limit: 10,
+                include_non_resolved: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            response
+                .results
+                .iter()
+                .flat_map(|r| &r.related)
+                .all(|edge| edge.relation != "tests")
+        );
+        sqlx::query("DELETE FROM projects WHERE id=?")
+            .bind(scope.project_id())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}

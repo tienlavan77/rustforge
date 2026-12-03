@@ -12,8 +12,8 @@ use forgerust::{
     infrastructure::database::{migration::run_migrations, pool::create_pool},
     modules::{
         code_index::{
-            file_scanner::parse_scanned_file, index_repository::replace_file,
-            parser_registry::ParserRegistry, scope::CodeIndexScope,
+            file_scanner::parse_scanned_file, graph_reconciliation::reconcile_project,
+            index_repository::replace_file, parser_registry::ParserRegistry, scope::CodeIndexScope,
         },
         files::checksum,
     },
@@ -303,6 +303,96 @@ async fn cli_and_http_search_have_domain_parity() {
     let http_json: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(cli_json, http_json);
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify CLI and authenticated HTTP search expose identical tests-relation semantics.
+/// Kiểm tra CLI và HTTP đã xác thực trả semantics quan hệ tests giống nhau.
+#[tokio::test]
+async fn cli_and_http_tests_relation_parity() {
+    let settings = forgerust::config::Settings::from_env().unwrap();
+    let pool = create_pool(&settings.database).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let auth = auth_settings();
+    let name = format!("phase4-r30-tests-parity-{}", Uuid::new_v4().simple());
+    let project_id = sqlx::query("INSERT INTO projects(name,slug,root_path) VALUES (?,?,?)")
+        .bind(&name)
+        .bind(&name)
+        .bind(format!("/tmp/{name}"))
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_id();
+    let scope = CodeIndexScope::new(project_id).unwrap();
+    let registry = ParserRegistry::with_supported_languages();
+    for (path, source) in [
+        ("src/auth.rs", b"pub fn register() {}".as_slice()),
+        (
+            "tests/auth.rs",
+            b"#[forgerust_test = \"src/auth.rs\"]\n#[test]\nfn register_test() {}".as_slice(),
+        ),
+    ] {
+        let scanned =
+            parse_scanned_file(&registry, path, checksum::calculate(source), source).unwrap();
+        replace_file(scope, &pool, &scanned).await.unwrap();
+    }
+    reconcile_project(&pool, scope).await.unwrap();
+    let token = admin_token(&pool, &auth).await;
+    let cli = Command::new(env!("CARGO_BIN_EXE_forgerust"))
+        .args([
+            "project",
+            "search",
+            "--project-id",
+            &project_id.to_string(),
+            "--query",
+            "register",
+            "--include-related",
+            "--relation",
+            "tests",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let app = create_router(AppState::new(pool.clone(), auth));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/projects/{project_id}/search?q=register&include_related=true&relation=tests"
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let http_json: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(cli_json, http_json);
+    let related = http_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|result| result["related"].as_array().into_iter().flatten())
+        .collect::<Vec<_>>();
+    assert!(related.iter().any(|edge| edge["relation"] == "tests"));
+    assert!(
+        related
+            .iter()
+            .all(|edge| edge["resolution_status"] == "resolved")
+    );
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(project_id)
         .execute(&pool)

@@ -57,6 +57,7 @@ async fn replace_file_once(
     pool: &MySqlPool,
     scanned: &ScannedFile,
 ) -> Result<(), CodeIndexError> {
+    tracing::debug!(path = %scanned.path, tests_count = scanned.parse_result.tests.len(), "Index projection received parsed test candidates");
     let mut transaction = pool.begin().await?;
     lock_revision(&mut transaction, scope).await?;
     let prior: Option<(u64, String)> = sqlx::query_as(
@@ -72,6 +73,7 @@ async fn replace_file_once(
             return Ok(());
         }
         invalidate_dependents(&mut transaction, scope, id).await?;
+        invalidate_test_relations(&mut transaction, scope, id).await?;
     }
     let language = language_for_path(&scanned.path);
     sqlx::query("INSERT INTO code_index_files (project_id, path, language, sha256, size_bytes, summary, indexed_at, index_version) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), 1) ON DUPLICATE KEY UPDATE language=VALUES(language), sha256=VALUES(sha256), size_bytes=VALUES(size_bytes), summary=VALUES(summary), indexed_at=CURRENT_TIMESTAMP(6), index_version=index_version+1")
@@ -170,16 +172,46 @@ async fn replace_file_once(
             .bind(edge.target.as_deref().unwrap_or(&edge.name)).execute(&mut *transaction).await?;
     }
     for test in &scanned.parse_result.tests {
-        if let Some(source_file_id) =
-            resolve_test_source(&mut transaction, scope, test.target_hint.as_deref()).await?
-        {
-            sqlx::query("INSERT INTO code_index_tests (project_id, test_file_id, source_file_id, test_name) VALUES (?, ?, ?, ?)")
-                .bind(scope.project_id()).bind(file_id).bind(source_file_id).bind(&test.name)
+        let source_file_id =
+            resolve_test_source(&mut transaction, scope, test.target_hint.as_deref()).await?;
+        if let Some(source_file_id) = source_file_id {
+            sqlx::query("INSERT INTO code_index_tests (project_id, test_file_id, source_file_id, test_name, resolution_status, test_sha256_snapshot, source_sha256_snapshot, index_version, target_path_hint) SELECT ?, ?, f.id, ?, 'resolved', ?, f.sha256, m.index_version + 1, ? FROM code_index_files f JOIN code_index_metadata m ON m.project_id=f.project_id WHERE f.project_id=? AND f.id=? ON DUPLICATE KEY UPDATE source_file_id=VALUES(source_file_id),resolution_status=VALUES(resolution_status),test_sha256_snapshot=VALUES(test_sha256_snapshot),source_sha256_snapshot=VALUES(source_sha256_snapshot),index_version=VALUES(index_version),target_path_hint=VALUES(target_path_hint)")
+                .bind(scope.project_id()).bind(file_id).bind(&test.name)
+                .bind(&scanned.checksum).bind(test.target_hint.as_deref()).bind(scope.project_id()).bind(source_file_id)
+                .execute(&mut *transaction).await.map_err(db_error)?;
+        } else if let Some(target_hint) = test.target_hint.as_deref() {
+            sqlx::query("INSERT INTO code_index_tests (project_id,test_file_id,test_name,resolution_status,resolution_reason,test_sha256_snapshot,index_version,target_path_hint) VALUES (?,?,?,'unresolved','target_not_indexed',?,(SELECT index_version FROM code_index_metadata WHERE project_id=?),?)")
+                .bind(scope.project_id()).bind(file_id).bind(&test.name).bind(&scanned.checksum).bind(scope.project_id()).bind(target_hint)
                 .execute(&mut *transaction).await.map_err(db_error)?;
         }
     }
+    resolve_pending_test_relations(&mut transaction, scope, &scanned.path).await?;
     facts_changed(&mut transaction, scope).await?;
     transaction.commit().await.map_err(db_error)
+}
+
+/// Resolve persisted test target hints after the referenced source file is indexed.
+/// Resolve target hint test đã lưu sau khi source file được index.
+async fn resolve_pending_test_relations(
+    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    scope: CodeIndexScope,
+    path: &str,
+) -> Result<(), CodeIndexError> {
+    sqlx::query("UPDATE code_index_tests t JOIN code_index_files f ON f.project_id=t.project_id AND f.path=t.target_path_hint SET t.source_file_id=f.id,t.source_sha256_snapshot=f.sha256,t.resolution_status='resolved',t.resolution_reason=NULL,t.index_version=f.index_version,t.graph_version=NULL WHERE t.project_id=? AND t.target_path_hint=? AND t.resolution_status<>'resolved'")
+        .bind(scope.project_id()).bind(path).execute(&mut **transaction).await.map_err(db_error)?;
+    Ok(())
+}
+
+/// Invalidate test relations when either endpoint file is re-indexed.
+/// Vô hiệu hóa quan hệ test khi một trong hai file endpoint được index lại.
+async fn invalidate_test_relations(
+    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    scope: CodeIndexScope,
+    file_id: u64,
+) -> Result<(), CodeIndexError> {
+    sqlx::query("UPDATE code_index_tests SET resolution_status='stale',resolution_reason='endpoint_file_changed' WHERE project_id=? AND (test_file_id=? OR source_file_id=?)")
+        .bind(scope.project_id()).bind(file_id).bind(file_id).execute(&mut **transaction).await.map_err(db_error)?;
+    Ok(())
 }
 
 /// Resolve test coverage only from an explicit target hint, never from the test file itself.
@@ -304,6 +336,7 @@ pub async fn remove_file(
             .await?;
     if let Some(id) = id {
         invalidate_dependents(&mut tx, scope, id).await?;
+        invalidate_test_relations(&mut tx, scope, id).await?;
         sqlx::query("DELETE FROM code_index_files WHERE project_id=? AND id=?")
             .bind(scope.project_id())
             .bind(id)

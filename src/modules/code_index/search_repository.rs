@@ -112,6 +112,7 @@ pub async fn fetch_related(
         .unwrap_or_else(|| vec!["imports", "dependencies", "calls", "references"]);
     for rel in relations {
         let (table, _target, target_symbol, source_symbol) = match rel {
+            "tests" => ("code_index_tests", "e.test_file_id", "NULL", "NULL"),
             "imports" => ("code_index_imports", "e.target_file_id", "NULL", "NULL"),
             "dependencies" => (
                 "code_index_dependencies",
@@ -133,23 +134,48 @@ pub async fn fetch_related(
             ),
             _ => continue,
         };
-        let target_file_join = if matches!(rel, "calls" | "references") {
+        let target_file_join = if rel == "tests" {
+            "LEFT JOIN code_index_files tf ON tf.id=e.test_file_id AND tf.project_id=e.project_id"
+        } else if matches!(rel, "calls" | "references") {
             "LEFT JOIN code_index_files tf ON tf.id=ts.file_id AND tf.project_id=e.project_id"
         } else {
             "LEFT JOIN code_index_files tf ON tf.id=e.target_file_id AND tf.project_id=e.project_id"
         };
-        let status = if include_non_resolved {
+        let status = if rel == "tests" {
+            if include_non_resolved {
+                "1=1"
+            } else {
+                "e.resolution_status='resolved' AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND e.test_sha256_snapshot=tf.sha256 AND e.source_sha256_snapshot=sf.sha256"
+            }
+        } else if include_non_resolved {
             "1=1"
         } else {
             "e.resolution_status='resolved' AND NOT e.is_broken AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND (e.resolver_version IS NULL OR e.resolver_version=m.resolver_version)"
         };
-        let snapshots = if matches!(rel, "calls" | "references") {
+        let snapshots = if rel == "tests" {
+            "NULL,NULL"
+        } else if matches!(rel, "calls" | "references") {
             "e.target_path_snapshot,e.target_symbol_key_snapshot"
         } else {
             "e.target_path_snapshot,NULL"
         };
+        let edge_evidence = if rel == "tests" {
+            "e.test_sha256_snapshot,e.source_sha256_snapshot"
+        } else {
+            "e.source_sha256,e.target_sha256"
+        };
+        let relation_metadata = if rel == "tests" {
+            "NULL,NULL"
+        } else {
+            "e.resolution_method,e.confidence"
+        };
+        let target_snapshot_path = if rel == "tests" {
+            "NULL"
+        } else {
+            "e.target_path_snapshot"
+        };
         let q = format!(
-            "SELECT e.id,COALESCE(tf.path,e.target_path_snapshot),ts.symbol_key,sf.path,cs.symbol_key,e.resolution_status,e.resolution_reason,e.resolution_method,e.confidence,e.source_sha256,e.target_sha256,{snapshots},e.index_version,m.graph_version FROM {table} e JOIN code_index_files sf ON sf.id=e.source_file_id AND sf.project_id=e.project_id LEFT JOIN code_index_symbols cs ON cs.id={source_symbol} AND cs.project_id=e.project_id LEFT JOIN code_index_symbols ts ON ts.id={target_symbol} AND ts.project_id=e.project_id {target_file_join} LEFT JOIN code_index_metadata m ON m.project_id=e.project_id WHERE e.project_id=? AND sf.path=? AND {status} ORDER BY e.id LIMIT ?"
+            "SELECT e.id,COALESCE(tf.path,{target_snapshot_path}),ts.symbol_key,sf.path,cs.symbol_key,e.resolution_status,e.resolution_reason,{relation_metadata},{edge_evidence},{snapshots},e.index_version,m.graph_version FROM {table} e JOIN code_index_files sf ON sf.id=e.source_file_id AND sf.project_id=e.project_id LEFT JOIN code_index_symbols cs ON cs.id={source_symbol} AND cs.project_id=e.project_id LEFT JOIN code_index_symbols ts ON ts.id={target_symbol} AND ts.project_id=e.project_id {target_file_join} LEFT JOIN code_index_metadata m ON m.project_id=e.project_id WHERE e.project_id=? AND sf.path=? AND {status} ORDER BY e.id LIMIT ?"
         );
         let rows: Vec<(
             u64,
@@ -180,6 +206,7 @@ pub async fn fetch_related(
                 "dependencies" => "dependency",
                 "calls" => "call",
                 "references" => "reference",
+                "tests" => "test",
                 _ => rel,
             };
             let candidates = fetch_edge_candidates(pool, project_id, edge_type, r.0).await?;
