@@ -48,6 +48,75 @@ pub struct GitService {
 }
 
 impl GitService {
+    /// Inspect user SSH configuration without reading private keys or mutating host files.
+    /// Kiểm tra cấu hình SSH user mà không đọc private key hoặc sửa file host.
+    pub async fn inspect_user_ssh(&self) -> Result<String, GitError> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| GitError::ProjectRoot("HOME is not set".into()))?;
+        let ssh_dir = PathBuf::from(home).join(".ssh");
+        let config = ssh_dir.join("config");
+        if !config.exists() {
+            return Err(GitError::CommandFailed {
+                operation: "SSH config inspection".into(),
+                details: "~/.ssh/config was not found".into(),
+            });
+        }
+        let content = tokio::fs::read_to_string(&config).await?;
+        let alias = ssh_alias_for_host(&content, "github.com");
+        if alias.is_none() {
+            return Err(GitError::CommandFailed {
+                operation: "SSH config inspection".into(),
+                details: "Host github.com was not configured".into(),
+            });
+        }
+        let known_hosts = ssh_dir.join("known_hosts");
+        if !known_hosts.exists() {
+            return Err(GitError::CommandFailed {
+                operation: "SSH config inspection".into(),
+                details: "~/.ssh/known_hosts was not found".into(),
+            });
+        }
+        self.configure_user_ssh().await?;
+        Ok(format!(
+            "SSH alias {} resolved from {}",
+            alias.unwrap(),
+            config.display()
+        ))
+    }
+
+    /// Configure this repository to use the user's read-only SSH config file.
+    /// Cấu hình repository dùng file SSH config read-only của user.
+    pub async fn configure_user_ssh(&self) -> Result<(), GitError> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| GitError::ProjectRoot("HOME is not set".into()))?;
+        let config = PathBuf::from(home).join(".ssh/config");
+        if !config.is_file() {
+            return Err(GitError::CommandFailed {
+                operation: "SSH config".into(),
+                details: "~/.ssh/config was not found".into(),
+            });
+        }
+        let command = format!("ssh -F {}", config.display());
+        self.run_git(["config", "core.sshCommand", command.as_str()])
+            .await?;
+        let content = tokio::fs::read_to_string(&config).await?;
+        let alias =
+            ssh_alias_for_host(&content, "github.com").ok_or_else(|| GitError::CommandFailed {
+                operation: "SSH config".into(),
+                details: "no alias maps to github.com".into(),
+            })?;
+        let instead_of = "git@github.com:";
+        let replacement = format!("git@{alias}:");
+        let key = format!("url.{replacement}.insteadOf");
+        self.run_git(["config", key.as_str(), instead_of]).await?;
+        Ok(())
+    }
+    /// Return the verified project root for safe user-facing progress output.
+    /// Trả project root đã xác minh cho progress output an toàn.
+    pub fn root_for_display(&self) -> &str {
+        self.root.to_str().unwrap_or("<invalid-root>")
+    }
+
     /// Create a Git service from a canonical project root.
     /// Tạo Git service từ project root canonical.
     pub fn new(project_id: u64, root: PathBuf) -> Result<Self, GitError> {
@@ -72,7 +141,23 @@ impl GitService {
         options: &GitInstallOptions,
         store: &S,
     ) -> Result<GitInstallResult, GitError> {
-        let result = self.install_files(options).await?;
+        self.install_with_store_progress(options, store, |_| {})
+            .await
+    }
+
+    /// Install Git metadata while reporting each workflow stage to the caller.
+    /// Cài metadata Git và báo từng giai đoạn workflow cho caller.
+    pub async fn install_with_store_progress<S, P>(
+        &self,
+        options: &GitInstallOptions,
+        store: &S,
+        progress: P,
+    ) -> Result<GitInstallResult, GitError>
+    where
+        S: GitMetadataStore,
+        P: Fn(&str) + Sync,
+    {
+        let result = self.install_files_progress(options, &progress).await?;
         if options.dry_run {
             return Ok(result);
         }
@@ -94,6 +179,7 @@ impl GitService {
             .upsert(metadata)
             .await
             .map_err(GitError::Persistence)?;
+        progress("✓ Persisted verified Git metadata");
         Ok(result)
     }
 
@@ -103,8 +189,20 @@ impl GitService {
         &self,
         options: &GitInstallOptions,
     ) -> Result<GitInstallResult, GitError> {
+        self.install_files_progress(options, &|_| {}).await
+    }
+
+    /// Execute the Git filesystem workflow and emit bounded progress messages.
+    /// Thực thi workflow filesystem Git và phát message tiến trình bounded.
+    async fn install_files_progress<P: Fn(&str) + Sync>(
+        &self,
+        options: &GitInstallOptions,
+        progress: &P,
+    ) -> Result<GitInstallResult, GitError> {
         self.ensure_git_available().await?;
+        progress("✓ Git executable available");
         self.validate_options(options)?;
+        progress("✓ Git options validated");
         let git_path = self.root.join(".git");
         if tokio::fs::symlink_metadata(&git_path).await.is_ok() {
             let metadata = tokio::fs::symlink_metadata(&git_path).await?;
@@ -114,9 +212,11 @@ impl GitService {
             if metadata.is_file() {
                 return Err(GitError::WorktreePointer);
             }
-            return self.inspect_existing(options).await;
+            progress("✓ Existing .git metadata found");
+            return self.inspect_existing_progress(options, progress).await;
         }
         if options.dry_run {
+            progress("✓ Dry-run complete; no Git or database mutation performed");
             return Ok(self.result("ready_to_initialize", false, options, false));
         }
         if !options.yes {
@@ -128,6 +228,7 @@ impl GitService {
         } else {
             self.run_git(["init", "--quiet"]).await?;
         }
+        progress("✓ Git metadata initialized");
         let top = self.run_git(["rev-parse", "--show-toplevel"]).await?;
         let canonical_top = std::fs::canonicalize(top.trim())?;
         if canonical_top != self.root {
@@ -135,12 +236,17 @@ impl GitService {
                 "Git top-level does not match project root".into(),
             ));
         }
+        progress("✓ Canonical Git root verified");
         if let Some(remote) = options.remote.as_deref() {
+            if transport_for_remote(remote).as_deref() == Some("ssh") {
+                self.configure_user_ssh().await?;
+            }
             let args = ["remote", "add", options.remote_name.as_str(), remote];
             self.run_git(args).await.map_err(|error| match error {
                 GitError::CommandFailed { .. } => GitError::RemoteExists,
                 other => other,
             })?;
+            progress("✓ Requested remote added");
             let verified = self
                 .run_git(["remote", "get-url", options.remote_name.as_str()])
                 .await?;
@@ -150,15 +256,17 @@ impl GitService {
                     details: "configured remote did not match the requested URL".into(),
                 });
             }
+            progress("✓ Configured remote verified");
         }
         Ok(self.result("initialized", true, options, options.remote.is_some()))
     }
 
-    /// Verify an existing repository and preserve its remote configuration.
-    /// Xác minh repository đã có và giữ nguyên cấu hình remote.
-    async fn inspect_existing(
+    /// Verify an existing repository while reporting root and remote checks.
+    /// Xác minh repository hiện có và báo kiểm tra root/remote.
+    async fn inspect_existing_progress<P: Fn(&str) + Sync>(
         &self,
         options: &GitInstallOptions,
+        progress: &P,
     ) -> Result<GitInstallResult, GitError> {
         let top = self.run_git(["rev-parse", "--show-toplevel"]).await?;
         if std::fs::canonicalize(top.trim())? != self.root {
@@ -166,6 +274,7 @@ impl GitService {
                 "existing Git top-level does not match project root".into(),
             ));
         }
+        progress("✓ Existing repository root verified");
         let existing_remote = self
             .run_git(["remote", "get-url", options.remote_name.as_str()])
             .await;
@@ -173,8 +282,12 @@ impl GitService {
             return Err(GitError::RemoteExists);
         }
         if let Some(remote) = options.remote.as_deref() {
+            if transport_for_remote(remote).as_deref() == Some("ssh") {
+                self.configure_user_ssh().await?;
+            }
             self.run_git(["remote", "add", options.remote_name.as_str(), remote])
                 .await?;
+            progress("✓ Requested remote added");
             let verified = self
                 .run_git(["remote", "get-url", options.remote_name.as_str()])
                 .await?;
@@ -184,6 +297,7 @@ impl GitService {
                     details: "configured remote did not match the requested URL".into(),
                 });
             }
+            progress("✓ Configured remote verified");
         }
         Ok(self.result(
             "already_initialized",
@@ -290,4 +404,33 @@ impl GitService {
             mutated,
         }
     }
+}
+
+/// Resolve an SSH alias whose HostName matches a concrete host.
+/// Tìm SSH alias có HostName khớp host cụ thể.
+fn ssh_alias_for_host(config: &str, hostname: &str) -> Option<String> {
+    let mut aliases = Vec::new();
+    for line in config.lines().map(str::trim) {
+        let mut parts = line.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        match keyword.to_ascii_lowercase().as_str() {
+            "host" => {
+                aliases = parts
+                    .filter(|part| !part.contains('*') && !part.contains('?'))
+                    .map(str::to_string)
+                    .collect()
+            }
+            "hostname"
+                if parts
+                    .next()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(hostname)) =>
+            {
+                return aliases.first().cloned();
+            }
+            _ => {}
+        }
+    }
+    None
 }
