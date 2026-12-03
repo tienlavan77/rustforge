@@ -86,3 +86,4 @@ Read the detailed rules before changing integrity-sensitive code:
 
 - `references/forgerust-invariants.md`
 - `references/review-rubric.md`
+- `references/search-code-continuation.md` for post-release search/index/graph/worker work.

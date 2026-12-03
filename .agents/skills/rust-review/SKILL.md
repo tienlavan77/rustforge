@@ -16,6 +16,7 @@ Review code and produce a prioritized report. Do not rewrite code unless the use
    - `../forgerust-coder/references/forgerust-invariants.md`
    - `../forgerust-coder/references/review-rubric.md`
 5. Do not infer a relation from a name, basename, symbol, or path similarity while reviewing evidence or tests.
+6. For post-release search/index/graph/worker work, read `../forgerust-coder/references/search-code-continuation.md` and separate in-process, subprocess, local, and remote evidence.
 
 ## Tools first
 
