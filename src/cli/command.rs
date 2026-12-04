@@ -92,6 +92,8 @@ pub enum SkillsCommand {
         dry_run: bool,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        yes: bool,
     },
     /// Ingest one skill from stdin or a project file through the shared service.
     /// Ingest một skill từ stdin hoặc file project qua service dùng chung.

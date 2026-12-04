@@ -64,29 +64,96 @@ pub async fn execute(command: SkillsCommand) -> Result<(), Box<dyn std::error::E
             project_id,
             dry_run,
             json,
+            yes,
         } => {
-            let id = project_id
-                .ok_or("skills scan requires --project-id for a project-scoped FileService root")?;
-            if scope.as_deref().is_some_and(|value| value != "global") {
-                return Err("--scope must be global when supplied".into());
-            }
-            let files = crate::modules::files::service::FileService::new(pool.clone());
-            let root_path = files.directory_path(id, "").await?;
-            let items = scanner::scan_relative(&files, id, &root).await?;
+            let is_global = scope.as_deref() == Some("global");
+            let mut selected_project_id = project_id;
+            let items = if is_global {
+                let configured = settings.global_skills_root.clone().ok_or(
+                    "Global skills root is not configured; set FORGERUST_GLOBAL_SKILLS_ROOT",
+                )?;
+                let configured = configured.canonicalize()?;
+                let requested = std::path::Path::new(&root)
+                    .canonicalize()
+                    .unwrap_or_else(|_| configured.join(&root));
+                if requested != configured && !requested.starts_with(&configured) {
+                    return Err(
+                        "Global scan root must be inside configured global skills root".into(),
+                    );
+                }
+                scanner::scan_global(&requested).await?
+            } else {
+                let id = match selected_project_id {
+                    Some(id) => id,
+                    None => {
+                        super::project::resolve_project_id_for_option(
+                            None,
+                            &pool,
+                            &crate::modules::files::service::FileService::new(pool.clone()),
+                        )
+                        .await?
+                    }
+                };
+                selected_project_id = Some(id);
+                let files = crate::modules::files::service::FileService::new(pool.clone());
+                scanner::scan_relative(&files, id, &root).await?
+            };
             let mut ingested = 0usize;
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            let mut unchanged = 0usize;
+            if !dry_run && is_global && !yes && json {
+                return Err("Global JSON mutation requires --yes".into());
+            }
+            if !dry_run && is_global && !yes && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            {
+                return Err("Global mutation requires --yes in non-interactive mode".into());
+            }
+            if !dry_run && is_global && !yes && !json {
+                println!(
+                    "Global skill scan will update skills shared by all ForgeRust projects. Continue? [y/N]"
+                );
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Err("Global scan cancelled".into());
+                }
+            }
             if !dry_run {
                 for item in &items {
                     if let Some(parsed) = &item.parsed {
-                        let request = request_from_parsed(parsed, SkillScope::Project(id));
-                        ingest(&pool, request).await?;
+                        let request = request_from_parsed(
+                            parsed,
+                            if is_global {
+                                SkillScope::Global
+                            } else {
+                                SkillScope::Project(selected_project_id.unwrap_or_default())
+                            },
+                            &item.relative_path,
+                        );
+                        match ingest(&pool, request).await?.outcome {
+                            crate::modules::skills::ingest::SkillIngestOutcome::Added => added += 1,
+                            crate::modules::skills::ingest::SkillIngestOutcome::Updated => {
+                                updated += 1
+                            }
+                            crate::modules::skills::ingest::SkillIngestOutcome::Unchanged => {
+                                unchanged += 1
+                            }
+                        }
                         ingested += 1;
                     }
                 }
             }
             if json {
                 println!(
-                    "{{\"skills\":{},\"ingested\":{},\"dry_run\":{}}}",
+                    "{{\"scope\":\"{}\",\"project_id\":{},\"skills\":{},\"added\":{},\"updated\":{},\"unchanged\":{},\"invalid\":{},\"deleted\":0,\"ingested\":{},\"dry_run\":{}}}",
+                    if is_global { "global" } else { "project" },
+                    selected_project_id.map_or("null".to_string(), |id| id.to_string()),
                     items.len(),
+                    added,
+                    updated,
+                    unchanged,
+                    items.iter().filter(|item| item.error.is_some()).count(),
                     ingested,
                     dry_run
                 );
@@ -98,7 +165,6 @@ pub async fn execute(command: SkillsCommand) -> Result<(), Box<dyn std::error::E
                     dry_run
                 );
             }
-            let _ = root_path;
         }
         SkillsCommand::Add {
             scope,
@@ -206,6 +272,7 @@ async fn read_content(
 fn request_from_parsed(
     parsed: &crate::modules::skills::model::ParsedSkill,
     scope: SkillScope,
+    source_path: &str,
 ) -> SkillIngestRequest {
     SkillIngestRequest {
         scope,
@@ -220,7 +287,7 @@ fn request_from_parsed(
             triggers: parsed.triggers.clone(),
             priority: parsed.priority,
             precedence: parsed.precedence.clone(),
-            source_path: "SKILL.md".into(),
+            source_path: format!("{source_path}/SKILL.md"),
         },
         content: parsed.body.clone(),
         references: parsed.references.clone(),

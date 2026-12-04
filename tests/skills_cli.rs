@@ -92,3 +92,31 @@ fn parses_skill_search_command() {
         })
     ));
 }
+
+/// Parse global scan confirmation flags used by automation.
+/// Parse flag xác nhận global scan dùng cho automation.
+#[test]
+fn parses_global_scan_yes_flag() {
+    let cli = Cli::try_parse_from([
+        "forgerust",
+        "skills",
+        "scan",
+        "--scope",
+        "global",
+        "--root",
+        "/tmp/skills",
+        "--yes",
+        "--json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(CliCommand::Skills {
+            command: SkillsCommand::Scan {
+                yes: true,
+                json: true,
+                ..
+            }
+        })
+    ));
+}

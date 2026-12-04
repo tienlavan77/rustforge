@@ -4,7 +4,8 @@
 use sha2::{Digest, Sha256};
 use sqlx::{MySqlPool, Row};
 
-use super::error::SkillError;
+use super::{error::SkillError, source_loader};
+use crate::modules::files::service::FileService;
 
 /// Maximum skill content bytes returned by one load operation.
 /// Số byte content skill tối đa được trả trong một lần load.
@@ -74,10 +75,10 @@ pub async fn load(
     }
     let query = match request.project_id {
         Some(_) => {
-            "SELECT id,project_id,slug,version,content,content_checksum,source_revision,status FROM skills WHERE id=? AND status='active' AND (project_id IS NULL OR project_id=?) LIMIT 1"
+            "SELECT id,project_id,slug,version,source_path,content,content_checksum,source_revision,status FROM skills WHERE id=? AND status='active' AND (project_id IS NULL OR project_id=?) LIMIT 1"
         }
         None => {
-            "SELECT id,project_id,slug,version,content,content_checksum,source_revision,status FROM skills WHERE id=? AND status='active' AND project_id IS NULL LIMIT 1"
+            "SELECT id,project_id,slug,version,source_path,content,content_checksum,source_revision,status FROM skills WHERE id=? AND status='active' AND project_id IS NULL LIMIT 1"
         }
     };
     let mut statement = sqlx::query(query).bind(request.skill_id);
@@ -89,12 +90,44 @@ pub async fn load(
         .await
         .map_err(|e| SkillError::Repository(e.to_string()))?
         .ok_or(SkillError::NotFound)?;
-    let content: String = row
+    let source_path: String = row
+        .try_get("source_path")
+        .map_err(|e| SkillError::Repository(e.to_string()))?;
+    let projected_content: String = row
         .try_get("content")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
     let checksum: String = row
         .try_get("content_checksum")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
+    let content = if source_path.ends_with("SKILL.md") {
+        let bytes = match row
+            .try_get::<Option<u64>, _>("project_id")
+            .map_err(|e| SkillError::Repository(e.to_string()))?
+        {
+            Some(project_id) => {
+                source_loader::load_project(
+                    &FileService::new(pool.clone()),
+                    project_id,
+                    &source_path,
+                )
+                .await
+            }
+            None => match source_loader::configured_global_root() {
+                Ok(root) => source_loader::load_global(&root, &source_path).await,
+                Err(error) => Err(error),
+            },
+        };
+        match bytes {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|_| SkillError::ChecksumMismatch)?,
+            Err(
+                source_loader::SkillSourceError::Unavailable
+                | source_loader::SkillSourceError::NotFound,
+            ) => return Err(SkillError::ChecksumMismatch),
+            Err(_) => return Err(SkillError::ChecksumMismatch),
+        }
+    } else {
+        projected_content
+    };
     if checksum != request.expected_checksum || checksum_bytes(content.as_bytes()) != checksum {
         return Err(SkillError::ChecksumMismatch);
     }

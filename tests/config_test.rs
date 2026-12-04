@@ -95,6 +95,7 @@ fn valid_settings() -> Settings {
             acquire_timeout_secs: 5,
             max_active_workers: 20,
         },
+        global_skills_root: None,
     }
 }
 

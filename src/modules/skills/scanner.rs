@@ -104,3 +104,93 @@ pub async fn scan_relative(
     }
     Ok(result)
 }
+
+/// Scan an approved global root without using any project FileService.
+/// Quét global root được phê duyệt mà không dùng FileService project.
+pub async fn scan_global(root: &Path) -> Result<Vec<SkillScanItem>, SkillError> {
+    let canonical = root
+        .canonicalize()
+        .map_err(|_| SkillError::PathEscapesRoot)?;
+    let mut files = Vec::new();
+    collect_global_files(&canonical, &canonical, &mut files)?;
+    let mut result = Vec::new();
+    let mut directories = std::collections::BTreeSet::new();
+    for path in &files {
+        if path.file_name().and_then(|v| v.to_str()) == Some("SKILL.md") {
+            if let Some(parent) = path.parent() {
+                directories.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for directory in directories.into_iter().take(256) {
+        let skill_path = directory.join("SKILL.md");
+        let relative = skill_path
+            .strip_prefix(&canonical)
+            .map_err(|_| SkillError::PathEscapesRoot)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let slug = directory
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        let bytes =
+            std::fs::read(&skill_path).map_err(|e| SkillError::Repository(e.to_string()))?;
+        match parse_skill(slug, "SKILL.md", &bytes) {
+            Ok(mut parsed) => {
+                let mut refs = Vec::new();
+                let ref_dir = directory.join("references");
+                if ref_dir.exists() {
+                    for path in files.iter().filter(|p| p.starts_with(&ref_dir)).take(256) {
+                        if path.extension().and_then(|v| v.to_str()) == Some("md") {
+                            let content = std::fs::read(path)
+                                .map_err(|e| SkillError::Repository(e.to_string()))?;
+                            let rel = path
+                                .strip_prefix(&canonical)
+                                .map_err(|_| SkillError::PathEscapesRoot)?
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            refs.push(parse_reference(&rel, &content)?);
+                        }
+                    }
+                }
+                refs.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+                parsed.references = refs;
+                result.push(SkillScanItem {
+                    relative_path: relative.trim_end_matches("/SKILL.md").to_string(),
+                    parsed: Some(parsed),
+                    error: None,
+                });
+            }
+            Err(error) => result.push(SkillScanItem {
+                relative_path: relative,
+                parsed: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+    Ok(result)
+}
+
+/// Recursively collect files while rejecting symlink escapes in the approved root.
+/// Thu thập file đệ quy và từ chối symlink thoát khỏi root được phê duyệt.
+fn collect_global_files(
+    root: &Path,
+    directory: &Path,
+    output: &mut Vec<std::path::PathBuf>,
+) -> Result<(), SkillError> {
+    for entry in std::fs::read_dir(directory).map_err(|e| SkillError::Repository(e.to_string()))? {
+        let entry = entry.map_err(|e| SkillError::Repository(e.to_string()))?;
+        let path = entry.path();
+        let meta =
+            std::fs::symlink_metadata(&path).map_err(|e| SkillError::Repository(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_global_files(root, &path, output)?;
+        } else if path.starts_with(root) {
+            output.push(path);
+        }
+    }
+    Ok(())
+}

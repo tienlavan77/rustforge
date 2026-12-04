@@ -42,6 +42,9 @@ pub struct Settings {
     pub database: DatabaseSettings,
     pub auth: AuthSettings,
     pub worker: WorkerSettings,
+    /// Optional approved global skill source root.
+    /// Root source skill global được phê duyệt, có thể không cấu hình.
+    pub global_skills_root: Option<std::path::PathBuf>,
 }
 
 /// Lỗi phát sinh trong quá trình đọc hoặc kiểm tra cấu hình.
@@ -199,6 +202,10 @@ impl Settings {
                 acquire_timeout_secs: worker_acquire_timeout_secs,
                 max_active_workers,
             },
+            global_skills_root: env::var("FORGERUST_GLOBAL_SKILLS_ROOT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(std::path::PathBuf::from),
         };
 
         settings.validate()?;

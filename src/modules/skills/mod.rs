@@ -13,3 +13,4 @@ pub mod repository;
 pub mod routes;
 pub mod scanner;
 pub mod search_handler;
+pub mod source_loader;
