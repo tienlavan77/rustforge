@@ -14,6 +14,30 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Run the local MCP stdio server for the trusted project context.
+    /// Chạy MCP stdio server cục bộ với project context đáng tin cậy.
+    #[command(
+        long_about = "Run MCP over stdio. Without options, bind the registered current directory or use global skills only if it is unregistered. Invalid or ambiguous projects are rejected."
+    )]
+    McpServer {
+        #[arg(
+            long,
+            conflicts_with = "project_id",
+            help = "Bind the exact registered project root; an unregistered root is rejected"
+        )]
+        project_root: Option<String>,
+        #[arg(
+            long = "project-id",
+            help = "Bind one registered project by ID, independent of the current directory"
+        )]
+        project_id: Option<u64>,
+    },
+    /// Manage the persistent MCP control plane from a trusted operator shell.
+    /// Quản lý control plane MCP persistent từ shell operator tin cậy.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
     /// Manage the skill catalog through shared ingest adapters.
     /// Quản lý skill catalog qua adapter ingest dùng chung.
     Skills {
@@ -55,6 +79,92 @@ pub enum CliCommand {
 
     /// Display application version.
     Version,
+}
+
+/// Persistent MCP administration commands shared with the HTTP control plane.
+/// Các command quản trị MCP persistent dùng chung semantics với HTTP.
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Authenticate against the running server control plane.
+    /// Xác thực với control plane của server đang chạy.
+    Admin {
+        #[arg(long, default_value = "127.0.0.1:3300")]
+        address: std::net::SocketAddr,
+        #[command(subcommand)]
+        command: McpAdminCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAdminCommand {
+    Tools {
+        #[command(subcommand)]
+        command: McpToolsCommand,
+    },
+    Audit {
+        #[command(subcommand)]
+        command: McpAuditCommand,
+    },
+    Reconcile {
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
+    Metrics,
+    Approval {
+        #[arg(value_parser = ["request", "grant"])]
+        step: String,
+        #[arg(long, value_parser = ["drain", "disable", "remove"])]
+        operation: String,
+        #[command(flatten)]
+        target: McpTransitionArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAuditCommand {
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpToolsCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Register {
+        #[arg(long)]
+        manifest: String,
+        #[command(flatten)]
+        mutation: McpMutationArgs,
+    },
+    Publish(McpTransitionArgs),
+    Enable(McpTransitionArgs),
+    Drain(McpTransitionArgs),
+    Disable(McpTransitionArgs),
+    Remove(McpTransitionArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct McpTransitionArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub version: String,
+    #[command(flatten)]
+    pub mutation: McpMutationArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct McpMutationArgs {
+    #[arg(long)]
+    pub expected_revision: u64,
+    #[arg(long)]
+    pub mutation_id: uuid::Uuid,
+    #[arg(long, default_value = "maintenance", value_parser = ["maintenance", "release", "validation"])]
+    pub reason_code: String,
 }
 
 /// Skill catalog commands exposed by the ForgeRust CLI.

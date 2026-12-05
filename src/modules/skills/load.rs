@@ -13,7 +13,7 @@ pub const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 /// Maximum reference count returned by one load operation.
 /// Số reference tối đa được trả trong một lần load.
 pub const MAX_REFERENCE_LIMIT: u16 = 64;
-/// Maximum reference content bytes returned in one operation.
+/// Maximum total reference content bytes returned in one operation.
 /// Số byte content reference tối đa trong một lần load.
 pub const MAX_REFERENCE_BYTES: usize = 512 * 1024;
 
@@ -99,71 +99,82 @@ pub async fn load(
     let checksum: String = row
         .try_get("content_checksum")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
-    let content = if source_path.ends_with("SKILL.md") {
-        let bytes = match row
-            .try_get::<Option<u64>, _>("project_id")
-            .map_err(|e| SkillError::Repository(e.to_string()))?
-        {
-            Some(project_id) => {
-                source_loader::load_project(
-                    &FileService::new(pool.clone()),
-                    project_id,
-                    &source_path,
-                )
-                .await
-            }
-            None => match source_loader::configured_global_root() {
-                Ok(root) => source_loader::load_global(&root, &source_path).await,
-                Err(error) => Err(error),
-            },
-        };
-        match bytes {
-            Ok(bytes) => String::from_utf8(bytes).map_err(|_| SkillError::ChecksumMismatch)?,
-            Err(
-                source_loader::SkillSourceError::Unavailable
-                | source_loader::SkillSourceError::NotFound,
-            ) => return Err(SkillError::ChecksumMismatch),
-            Err(_) => return Err(SkillError::ChecksumMismatch),
-        }
-    } else {
-        projected_content
-    };
-    if checksum != request.expected_checksum || checksum_bytes(content.as_bytes()) != checksum {
-        return Err(SkillError::ChecksumMismatch);
-    }
     let revision: Option<String> = row
         .try_get("source_revision")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
-    if request.expected_revision.as_ref() != revision.as_ref() {
-        return Err(SkillError::RevisionMismatch);
+    if checksum != request.expected_checksum {
+        return Err(SkillError::ChecksumMismatch);
     }
-    if content.len() > MAX_CONTENT_BYTES {
-        return Err(SkillError::SizeLimit);
+    if request.expected_revision != revision {
+        return Err(SkillError::RevisionMismatch);
     }
     let skill_project: Option<u64> = row
         .try_get("project_id")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
+    if source_path.contains([':', '\\'])
+        || std::path::Path::new(&source_path).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(SkillError::PathEscapesRoot);
+    }
+    let file_backed = source_path.ends_with("SKILL.md");
+    let content = if file_backed {
+        read_source(pool, skill_project, &source_path, None).await?
+    } else {
+        projected_content
+    };
+    if content.len() > MAX_CONTENT_BYTES {
+        return Err(SkillError::SizeLimit);
+    }
+    if checksum_bytes(content.as_bytes()) != checksum {
+        return Err(SkillError::ChecksumMismatch);
+    }
     let skill_id: u64 = row
         .try_get("id")
         .map_err(|e| SkillError::Repository(e.to_string()))?;
     let mut references = Vec::new();
     if request.include_references {
+        let mut total_reference_bytes = 0;
         let rows = sqlx::query("SELECT relative_path,title,content,content_checksum,status FROM skill_references WHERE skill_id=? AND status='active' ORDER BY relative_path ASC LIMIT ?")
             .bind(skill_id).bind(request.reference_limit as u32).fetch_all(pool).await.map_err(|e| SkillError::Repository(e.to_string()))?;
         for row in rows {
-            let body: String = row
-                .try_get("content")
+            let relative_path: String = row
+                .try_get("relative_path")
                 .map_err(|e| SkillError::Repository(e.to_string()))?;
+            let body: String = if file_backed {
+                let directory = source_path.strip_suffix("SKILL.md").unwrap_or_default();
+                if !relative_path.starts_with(&format!("{directory}references/")) {
+                    return Err(SkillError::PathEscapesRoot);
+                }
+                read_source(
+                    pool,
+                    skill_project,
+                    &relative_path,
+                    Some(MAX_REFERENCE_BYTES - total_reference_bytes),
+                )
+                .await?
+            } else {
+                row.try_get("content")
+                    .map_err(|e| SkillError::Repository(e.to_string()))?
+            };
             let stored: String = row
                 .try_get("content_checksum")
                 .map_err(|e| SkillError::Repository(e.to_string()))?;
-            if body.len() > MAX_REFERENCE_BYTES || checksum_bytes(body.as_bytes()) != stored {
+            total_reference_bytes += body.len();
+            if total_reference_bytes > MAX_REFERENCE_BYTES {
+                return Err(SkillError::ReferenceSizeLimit);
+            }
+            if checksum_bytes(body.as_bytes()) != stored {
                 return Err(SkillError::ChecksumMismatch);
             }
             references.push(SkillReferenceDocument {
-                relative_path: row
-                    .try_get("relative_path")
-                    .map_err(|e| SkillError::Repository(e.to_string()))?,
+                relative_path,
                 title: row
                     .try_get("title")
                     .map_err(|e| SkillError::Repository(e.to_string()))?,
@@ -188,6 +199,35 @@ pub async fn load(
         content,
         references,
     })
+}
+
+/// Read a verified catalog locator through the loader for its own scope.
+/// Đọc đường dẫn trong catalog qua loader của đúng phạm vi.
+async fn read_source(
+    pool: &MySqlPool,
+    project_id: Option<u64>,
+    path: &str,
+    reference_budget: Option<usize>,
+) -> Result<String, SkillError> {
+    use source_loader::SkillSourceError;
+    let maximum = reference_budget.unwrap_or(MAX_CONTENT_BYTES);
+    let result = match project_id {
+        Some(id) => {
+            source_loader::load_project(&FileService::new(pool.clone()), id, path, maximum).await
+        }
+        None => match source_loader::configured_global_root() {
+            Ok(root) => source_loader::load_global_bounded(&root, path, maximum).await,
+            Err(error) => Err(error),
+        },
+    };
+    let bytes = result.map_err(|error| match error {
+        SkillSourceError::SizeLimit if reference_budget.is_some() => SkillError::ReferenceSizeLimit,
+        SkillSourceError::SizeLimit => SkillError::SizeLimit,
+        SkillSourceError::NotFound => SkillError::SourceNotFound,
+        SkillSourceError::InvalidPath => SkillError::PathEscapesRoot,
+        _ => SkillError::SourceUnavailable,
+    })?;
+    String::from_utf8(bytes).map_err(|_| SkillError::SourceUnavailable)
 }
 
 /// Compute the server-side checksum used for load evidence verification.

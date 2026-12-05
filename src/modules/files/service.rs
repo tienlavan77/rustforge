@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -65,6 +65,31 @@ impl FileService {
             checksum: checksum::calculate(&content),
             content,
         })
+    }
+
+    /// Read a confined file without allocating beyond the caller's byte limit.
+    /// Đọc file trong root mà không cấp phát vượt giới hạn byte của bên gọi.
+    pub async fn read_file_bounded(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = path_policy::resolve(&root, relative_path)?;
+        if !fs::metadata(&path)?.is_file() {
+            return Err(FileServiceError::InvalidRelativePath(
+                relative_path.to_owned(),
+            ));
+        }
+        let mut content = Vec::new();
+        File::open(path)?
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut content)?;
+        if content.len() > max_bytes {
+            return Err(FileServiceError::ReadLimitExceeded);
+        }
+        Ok(content)
     }
 
     /// Write a file atomically after validating its expected checksum.

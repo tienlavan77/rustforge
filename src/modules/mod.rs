@@ -10,6 +10,7 @@ pub mod code_index;
 pub mod files;
 pub mod git;
 pub mod health;
+pub mod mcp;
 pub mod projects;
 pub mod roles;
 pub mod skills;

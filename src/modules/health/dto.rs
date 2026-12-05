@@ -68,4 +68,15 @@ impl HealthResponse {
             }),
         }
     }
+
+    /// Create a readiness response while the server is draining existing work.
+    /// Tạo phản hồi readiness khi server đang drain công việc hiện có.
+    pub fn draining() -> Self {
+        Self {
+            status: "draining",
+            application: "ForgeRust".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            database: None,
+        }
+    }
 }

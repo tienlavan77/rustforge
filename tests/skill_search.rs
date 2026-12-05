@@ -72,16 +72,20 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
     run_migrations(&pool).await?;
     let project_id = project(&pool).await;
     let other_id = project(&pool).await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let shared = format!("shared-{suffix}");
+    let global_only = format!("global-only-{suffix}");
+    let other = format!("other-{suffix}");
     ingest(
         &pool,
-        request(SkillScope::Global, "shared", "Global Rust", "global rules"),
+        request(SkillScope::Global, &shared, "Global Rust", "global rules"),
     )
     .await?;
     ingest(
         &pool,
         request(
             SkillScope::Global,
-            "global-only",
+            &global_only,
             "Global Review",
             "review rules",
         ),
@@ -91,7 +95,7 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
         &pool,
         request(
             SkillScope::Project(project_id),
-            "shared",
+            &shared,
             "Project Rust",
             "project override",
         ),
@@ -101,7 +105,7 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
         &pool,
         request(
             SkillScope::Project(other_id),
-            "other",
+            &other,
             "Other Project",
             "other scope",
         ),
@@ -111,7 +115,7 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
         &pool,
         SkillSearchRequest {
             project_id: Some(project_id),
-            query: "shared".into(),
+            query: shared.clone(),
             language: Some("RUST".into()),
             task: Some("review".into()),
             limit: 10,
@@ -131,7 +135,7 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
         &pool,
         SkillSearchRequest {
             project_id: None,
-            query: "shared".into(),
+            query: shared.clone(),
             language: None,
             task: None,
             limit: 10,
@@ -173,7 +177,9 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
         .bind(other_id)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM skills WHERE project_id IS NULL AND slug IN ('shared','global-only')")
+    sqlx::query("DELETE FROM skills WHERE project_id IS NULL AND slug IN (?, ?)")
+        .bind(global_only)
+        .bind(shared)
         .execute(&pool)
         .await?;
     Ok(())

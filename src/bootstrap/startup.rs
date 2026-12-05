@@ -1,3 +1,6 @@
+//! HTTP bootstrap, persistent registry validation and graceful shutdown.
+//! Khởi động HTTP, kiểm tra registry bền vững và tắt an toàn.
+
 use tokio::{
     net::TcpListener,
     sync::oneshot,
@@ -8,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     app_state::AppState,
     config::Settings,
-    infrastructure::database::{create_pool, health::check_database},
+    infrastructure::database::{create_pool, health::check_database, migration::verify_migrations},
     server::router::create_router,
 };
 
@@ -55,6 +58,15 @@ pub async fn run_server(
     settings: Settings,
     app_state: AppState,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    verify_migrations(&app_state.db)
+        .await
+        .map_err(|_| std::io::Error::other("schema_incompatible"))?;
+    // Reconcile the durable MCP registry before binding the public listener.
+    // Reconcile registry MCP bền vững trước khi bind listener công khai.
+    app_state
+        .mcp_http
+        .initialize_persistent(&app_state.db)
+        .await?;
     // Keep database pool for shutdown cleanup.
     let database_pool = app_state.db.clone();
 
@@ -93,6 +105,7 @@ pub async fn run_server(
 
             // Receive Ctrl+C or SIGTERM.
             _ = shutdown_signal() => {
+                app_state.mcp_http.begin_draining();
                 tracing::info!(
                     timeout_seconds = 30,
                     "Starting graceful shutdown"

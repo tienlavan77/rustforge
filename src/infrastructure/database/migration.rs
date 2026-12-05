@@ -1,11 +1,49 @@
-use sqlx::{MySqlPool, migrate::MigrateError};
+//! Embedded migration application and read-only startup compatibility checks.
+//! Chạy migration nhúng và kiểm tra tương thích chỉ đọc khi khởi động.
+
+use sqlx::{
+    MySqlPool,
+    migrate::{Migrate, MigrateError, Migrator},
+};
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// Thực thi các database migration chưa được áp dụng.
 /// Run all pending database migrations.
 pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrateError> {
-    sqlx::migrate!("./migrations").run(pool).await?;
+    MIGRATOR.run(pool).await?;
 
     tracing::info!("Database migrations completed");
 
+    Ok(())
+}
+
+/// Require the exact successful migration set without granting runtime DDL access.
+/// Yêu cầu đúng tập migration thành công mà không cấp quyền DDL cho tiến trình server.
+pub async fn verify_migrations(pool: &MySqlPool) -> Result<(), MigrateError> {
+    let mut conn = pool.acquire().await?;
+    if let Some(version) = conn.dirty_version().await? {
+        return Err(MigrateError::Dirty(version));
+    }
+    let applied = conn.list_applied_migrations().await?;
+    for migration in &applied {
+        let expected = MIGRATOR
+            .iter()
+            .find(|item| {
+                !item.migration_type.is_down_migration() && item.version == migration.version
+            })
+            .ok_or(MigrateError::VersionMissing(migration.version))?;
+        if migration.checksum != expected.checksum {
+            return Err(MigrateError::VersionMismatch(migration.version));
+        }
+    }
+    for migration in MIGRATOR
+        .iter()
+        .filter(|item| !item.migration_type.is_down_migration())
+    {
+        if !applied.iter().any(|item| item.version == migration.version) {
+            return Err(MigrateError::VersionNotPresent(migration.version));
+        }
+    }
     Ok(())
 }

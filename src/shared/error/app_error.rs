@@ -129,8 +129,12 @@ impl From<SkillError> for AppError {
             SkillError::InvalidReferencePath => {
                 Self::BadRequest("Invalid skill reference path".into())
             }
-            SkillError::SizeLimit => {
+            SkillError::SizeLimit | SkillError::ReferenceSizeLimit => {
                 Self::BadRequest("Skill input exceeds the allowed size".into())
+            }
+            SkillError::SourceNotFound => Self::NotFound,
+            SkillError::SourceUnavailable => {
+                Self::InternalServerError("Skill source unavailable".into())
             }
             SkillError::ChecksumMismatch | SkillError::RevisionMismatch => {
                 Self::Conflict("Skill evidence is stale or mismatched".into())
@@ -155,6 +159,9 @@ impl From<FileServiceError> for AppError {
     fn from(error: FileServiceError) -> Self {
         match error {
             FileServiceError::ProjectNotFound | FileServiceError::FileNotFound => Self::NotFound,
+            FileServiceError::ReadLimitExceeded => {
+                Self::BadRequest("Project file exceeds read limit".into())
+            }
             FileServiceError::AbsolutePathNotAllowed
             | FileServiceError::PathTraversalNotAllowed
             | FileServiceError::InvalidRelativePath(_)

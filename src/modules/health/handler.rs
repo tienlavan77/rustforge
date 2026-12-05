@@ -1,3 +1,6 @@
+//! Public liveness and dependency-aware readiness handlers.
+//! Handler liveness công khai và readiness theo trạng thái phụ thuộc.
+
 use axum::{Json, extract::State, http::StatusCode};
 
 use super::dto::HealthResponse;
@@ -14,6 +17,18 @@ pub async fn live() -> Json<HealthResponse> {
 /// Kiểm tra backend và MariaDB đã sẵn sàng phục vụ request hay chưa.
 /// Check whether the backend and MariaDB are ready to serve requests.
 pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    if state.mcp_http.is_draining() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse::draining()),
+        );
+    }
+    if state.mcp_http.check_persistent(&state.db).await.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse::not_ready()),
+        );
+    }
     match check_database(&state.db).await {
         Ok(()) => (StatusCode::OK, Json(HealthResponse::ready())),
         Err(error) => {

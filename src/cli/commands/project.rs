@@ -292,37 +292,60 @@ async fn resolve_project_id(
     if let Some(project_id) = project_id {
         return Ok(project_id);
     }
-    let current_root = fs::canonicalize(std::env::current_dir()?)?;
-    let discovered: Vec<u64> =
-        sqlx::query_scalar("SELECT id FROM projects WHERE CAST(root_path AS BINARY) = ? LIMIT 2")
-            .bind(current_root.as_os_str().as_encoded_bytes())
-            .fetch_all(pool)
-            .await?;
-    let project_id = match discovered.as_slice() {
-        [id] => *id,
-        [] => return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Project ID is missing; run from the root of a registered project or pass --project-id",
-        )
-        .into()),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Multiple projects share this root; pass --project-id",
+    resolve_registered_project(None, &std::env::current_dir()?, pool, files)
+        .await?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
+            "Project ID is missing; run from the root of a registered project or pass --project-id").into())
+}
+
+/// Resolve and verify an exact root or explicit ID; only an unmatched root returns None.
+/// Resolve và xác minh root chính xác hoặc ID; chỉ root chưa đăng ký mới trả None.
+pub(super) async fn resolve_registered_project(
+    id: Option<u64>,
+    root: &Path,
+    pool: &sqlx::MySqlPool,
+    files: &FileService,
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    let (project_id, registered_root): (u64, String) = if let Some(id) = id {
+        sqlx::query_as("SELECT id, root_path FROM projects WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Project ID {id} was not found"),
+                )
+            })?
+    } else {
+        let canonical = fs::canonicalize(root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Project root cannot be resolved",
             )
-            .into());
+        })?;
+        let rows: Vec<(u64, String)> = sqlx::query_as(
+            "SELECT id, root_path FROM projects WHERE CAST(root_path AS BINARY) = ? LIMIT 2",
+        )
+        .bind(canonical.as_os_str().as_encoded_bytes())
+        .fetch_all(pool)
+        .await?;
+        match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row.clone(),
+            _ => return Err("Multiple projects share this root; pass --project-id".into()),
         }
     };
-    let metadata = files.read_file(project_id, METADATA_PATH).await?;
-    let metadata: ProjectMetadata = serde_json::from_slice(&metadata.content)?;
-    if metadata.id != project_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Project metadata ID does not match the database record",
-        )
-        .into());
+    let metadata = files
+        .read_file(project_id, METADATA_PATH)
+        .await
+        .map_err(|_| "Project metadata is unavailable")?;
+    let metadata: ProjectMetadata =
+        serde_json::from_slice(&metadata.content).map_err(|_| "Project metadata is invalid")?;
+    if metadata.id != project_id || metadata.root_path != registered_root {
+        return Err("Project metadata ID or root does not match the database record".into());
     }
-    Ok(project_id)
+    Ok(Some(project_id))
 }
 
 /// Resolve the current registered project ID for other CLI subcommands.

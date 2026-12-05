@@ -34,6 +34,7 @@ pub struct AppState {
     /// Shared service for all project-root filesystem operations.
     pub files: FileService,
     pub workers: WorkerManager,
+    pub mcp_http: crate::modules::mcp::http::HttpMcpState,
 }
 
 impl AppState {
@@ -71,6 +72,7 @@ impl AppState {
             projects,
             files,
             workers,
+            mcp_http: crate::modules::mcp::http::HttpMcpState::default(),
         }
     }
 }

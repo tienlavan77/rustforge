@@ -4,6 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::modules::files::service::FileService;
+use tokio::io::AsyncReadExt;
 
 /// Typed failures from an approved skill source boundary.
 /// Lỗi typed từ boundary source skill được phê duyệt.
@@ -11,6 +12,7 @@ use crate::modules::files::service::FileService;
 pub enum SkillSourceError {
     Unavailable,
     InvalidPath,
+    SizeLimit,
     NotFound,
     Io(String),
 }
@@ -21,6 +23,7 @@ impl std::fmt::Display for SkillSourceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable => write!(formatter, "Skill source is unavailable"),
+            Self::SizeLimit => write!(formatter, "Skill source exceeds the read limit"),
             Self::InvalidPath => write!(formatter, "Invalid skill source path"),
             Self::NotFound => write!(formatter, "Skill source was not found"),
             Self::Io(_) => write!(formatter, "Skill source read failed"),
@@ -33,6 +36,16 @@ impl std::error::Error for SkillSourceError {}
 /// Load bounded bytes from the configured global ForgeRust skill root.
 /// Tải bytes bounded từ global skill root đã cấu hình.
 pub async fn load_global(root: &Path, relative_path: &str) -> Result<Vec<u8>, SkillSourceError> {
+    load_global_bounded(root, relative_path, super::load::MAX_CONTENT_BYTES).await
+}
+
+/// Read a confined global Markdown source up to the caller's byte limit.
+/// Đọc nguồn Markdown global trong root đến giới hạn byte của bên gọi.
+pub(super) async fn load_global_bounded(
+    root: &Path,
+    relative_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SkillSourceError> {
     let path = safe_skill_path(root, relative_path)?;
     let canonical_root = std::fs::canonicalize(root).map_err(|_| SkillSourceError::Unavailable)?;
     let canonical_path = std::fs::canonicalize(&path).map_err(|error| {
@@ -45,13 +58,24 @@ pub async fn load_global(root: &Path, relative_path: &str) -> Result<Vec<u8>, Sk
     if !canonical_path.starts_with(&canonical_root) || !canonical_path.is_file() {
         return Err(SkillSourceError::InvalidPath);
     }
-    tokio::fs::read(canonical_path).await.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            SkillSourceError::NotFound
-        } else {
-            SkillSourceError::Io(error.to_string())
-        }
-    })
+    let file = tokio::fs::File::open(canonical_path)
+        .await
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                SkillSourceError::NotFound
+            } else {
+                SkillSourceError::Io(error.to_string())
+            }
+        })?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| SkillSourceError::Io(error.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Err(SkillSourceError::SizeLimit);
+    }
+    Ok(bytes)
 }
 
 /// Load bounded bytes from the FileService of the selected project.
@@ -60,17 +84,26 @@ pub async fn load_project(
     files: &FileService,
     project_id: u64,
     relative_path: &str,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, SkillSourceError> {
     if project_id == 0 || !is_safe_relative(relative_path) {
         return Err(SkillSourceError::InvalidPath);
     }
     files
-        .read_file(project_id, relative_path)
+        .read_file_bounded(project_id, relative_path, max_bytes)
         .await
-        .map(|content| content.content)
         .map_err(|error| match error {
+            crate::modules::files::error::FileServiceError::ReadLimitExceeded => {
+                SkillSourceError::SizeLimit
+            }
             crate::modules::files::error::FileServiceError::FileNotFound => {
                 SkillSourceError::NotFound
+            }
+            crate::modules::files::error::FileServiceError::AbsolutePathNotAllowed
+            | crate::modules::files::error::FileServiceError::PathTraversalNotAllowed
+            | crate::modules::files::error::FileServiceError::SymlinkOutsideProjectRoot
+            | crate::modules::files::error::FileServiceError::InvalidRelativePath(_) => {
+                SkillSourceError::InvalidPath
             }
             _ => SkillSourceError::Io(error.to_string()),
         })
@@ -97,12 +130,13 @@ fn safe_skill_path(root: &Path, relative_path: &str) -> Result<PathBuf, SkillSou
     Ok(root.join(relative_path))
 }
 
-/// Reject absolute, traversal, and non-skill source paths.
-/// Từ chối path absolute, traversal và source path không phải skill.
+/// Reject absolute, traversal, and non-Markdown source paths.
+/// Từ chối path absolute, traversal và source path không phải Markdown.
 fn is_safe_relative(path: &str) -> bool {
     !path.is_empty()
         && !Path::new(path).is_absolute()
-        && path.ends_with("SKILL.md")
+        && path.ends_with(".md")
+        && !path.contains(['\\', ':'])
         && Path::new(path).components().all(|component| {
             !matches!(
                 component,

@@ -6,7 +6,11 @@ use axum::{Router, http::StatusCode, middleware, routing::get};
 use crate::{
     app_state::AppState,
     modules::auth::middleware::{authenticate_with_app_state, require_role},
-    modules::{appsettings, auth, health, projects, skills},
+    modules::{
+        appsettings, auth, health,
+        mcp::{admin as mcp_admin, http},
+        projects, skills,
+    },
     server::middleware::request_id::request_id_middleware,
 };
 
@@ -21,6 +25,8 @@ pub fn create_router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(projects::routes(state.clone()))
         .merge(skills::routes::routes(state.clone()))
+        .merge(http::routes(state.clone()))
+        .merge(mcp_admin::routes(state.clone()))
         .merge(create_admin_router(state.clone()))
         // Apply request ID middleware.
         // Áp dụng middleware quản lý Request ID.

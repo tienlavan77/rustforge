@@ -14,6 +14,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/health", get(handler::health))
         .route("/api/health/live", get(handler::live))
         .route("/api/health/ready", get(handler::ready))
+        .route("/healthz", get(handler::live))
+        .route("/readyz", get(handler::ready))
         .route("/api/debug/error", get(handler::error_test))
         .route(
             "/api/debug/internal-error",

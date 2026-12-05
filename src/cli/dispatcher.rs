@@ -16,6 +16,21 @@ pub async fn dispatch(command: CliCommand) {
                 std::process::exit(1);
             }
         }
+        CliCommand::McpServer {
+            project_root,
+            project_id,
+        } => {
+            if let Err(error) = crate::cli::commands::mcp::execute(project_root, project_id).await {
+                eprintln!("MCP server failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Mcp { command } => {
+            if let Err(error) = crate::cli::commands::mcp::admin_execute(command).await {
+                eprintln!("MCP admin command failed: {error}");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Git { command } => {
             if let Err(error) = crate::cli::commands::git::execute(command).await {
                 eprintln!("Git command failed: {error}");
