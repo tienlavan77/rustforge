@@ -79,7 +79,7 @@ fn hit(response: &Value, skill: u64) -> &Value {
 async fn http_project_a_b_global_scope() {
     // Change the global loader configuration only in a dedicated test process.
     let Some(global_root) = std::env::var_os(ISOLATED_GLOBAL) else {
-        let global = std::env::temp_dir().join(format!("mcp-http-global-{}", Uuid::new_v4()));
+        let global = support::test_tmp_root("mcp-http-global");
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["http_project_a_b_global_scope", "--exact", "--nocapture"])
             .env(ISOLATED_GLOBAL, &global)

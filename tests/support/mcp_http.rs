@@ -30,6 +30,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
+/// Allocate disposable MCP fixture paths under the project-owned `.forgerust/tmp` directory.
+/// Cấp phát đường dẫn fixture MCP tạm trong `.forgerust/tmp` thuộc project.
+pub fn test_tmp_root(label: &str) -> std::path::PathBuf {
+    let base = std::env::current_dir()
+        .expect("test current directory")
+        .join(".forgerust/tmp");
+    std::fs::create_dir_all(&base).expect("create project test temporary directory");
+    base.join(format!("{label}-{}", Uuid::new_v4().simple()))
+}
+
 pub const SESSIONS: &str = "/api/mcp/sessions";
 pub const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -110,16 +120,27 @@ impl Fixture {
             .execute(owner)
             .await
             .unwrap();
+        // Remove dump lock statements so a disposable restore only needs table DDL/DML privileges.
+        // Loại bỏ câu lệnh lock để restore disposable chỉ cần quyền DDL/DML bảng.
+        let restore_dump = dump
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| {
+                let text = String::from_utf8_lossy(line);
+                !text.starts_with("LOCK TABLES") && !text.starts_with("UNLOCK TABLES")
+            })
+            .flat_map(|line| line.iter().copied().chain(std::iter::once(b'\n')))
+            .collect::<Vec<_>>();
         let mut restore = database_client("mariadb", &url)
             .arg(&target)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("mariadb client is required for MCP recovery acceptance");
         let mut input = restore.stdin.take().unwrap();
         let restored = tokio::time::timeout(DEADLINE, async {
-            input.write_all(&dump.stdout).await?;
+            input.write_all(&restore_dump).await?;
             drop(input);
             restore.wait().await
         })
@@ -179,7 +200,12 @@ impl Fixture {
             .unwrap_or_else(|_| settings.database.url.clone());
         let mut url = url::Url::parse(&base).expect("valid test DB URL");
         let schema = format!("forgerust_mcp_test_{}", Uuid::new_v4().simple());
-        let owner = sqlx::MySqlPool::connect(&base)
+        let owner = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .min_connections(0)
+            .acquire_timeout(Duration::from_secs(30))
+            .idle_timeout(Some(Duration::from_secs(5)))
+            .connect(&base)
             .await
             .expect("connect to MariaDB fixture");
         sqlx::query(&format!("CREATE DATABASE `{schema}`"))
@@ -188,7 +214,14 @@ impl Fixture {
             .expect("fixture requires CREATE DATABASE; set FORGERUST_MCP_TEST_DATABASE_URL");
         url.set_path(&schema);
         settings.database.url = url.to_string();
-        let pool = create_pool(&settings.database).await.unwrap();
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .min_connections(0)
+            .acquire_timeout(Duration::from_secs(30))
+            .idle_timeout(Some(Duration::from_secs(5)))
+            .connect(&settings.database.url)
+            .await
+            .unwrap();
         run_migrations(&pool).await.unwrap();
         Self {
             state: AppState::new(pool, settings.auth.clone()),

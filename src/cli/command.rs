@@ -85,6 +85,24 @@ pub enum CliCommand {
 /// Các command quản trị MCP persistent dùng chung semantics với HTTP.
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
+    /// Inspect or operate the server tool catalog through the trusted control plane.
+    /// Xem hoặc thao tác catalog tool qua control plane đáng tin cậy.
+    Tools {
+        #[command(subcommand)]
+        command: McpToolsCommand,
+    },
+    /// Manage project exposure only when a persistent exposure policy is available.
+    /// Quản lý exposure project khi có policy persistent tương ứng.
+    Project {
+        #[command(subcommand)]
+        command: McpProjectCommand,
+    },
+    /// Manage project-local Claude Code and Codex MCP settings.
+    /// Quản lý cấu hình MCP project-local của Claude Code và Codex.
+    Client {
+        #[command(subcommand)]
+        command: McpClientCommand,
+    },
     /// Authenticate against the running server control plane.
     /// Xác thực với control plane của server đang chạy.
     Admin {
@@ -93,6 +111,119 @@ pub enum McpCommand {
         #[command(subcommand)]
         command: McpAdminCommand,
     },
+}
+
+/// Project-scoped MCP exposure commands with explicit safe refusal semantics.
+/// Lệnh exposure MCP theo project với semantics từ chối an toàn rõ ràng.
+#[derive(Debug, Subcommand)]
+pub enum McpProjectCommand {
+    Tools {
+        #[command(subcommand)]
+        command: McpProjectToolsCommand,
+    },
+}
+
+/// Project tool exposure operations.
+/// Các thao tác exposure tool cho project.
+#[derive(Debug, Subcommand)]
+pub enum McpProjectToolsCommand {
+    List {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    Add(ProjectToolArgs),
+    Remove(ProjectToolArgs),
+}
+
+/// Bounded project tool identity and confirmation options.
+/// Identity tool project có giới hạn và tùy chọn xác nhận.
+#[derive(Debug, clap::Args)]
+pub struct ProjectToolArgs {
+    #[arg(long = "project-id")]
+    pub project_id: u64,
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub version: String,
+    #[arg(long)]
+    pub yes: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Project-local MCP settings operations for supported agent clients.
+/// Các thao tác settings MCP project-local cho client agent được hỗ trợ.
+#[derive(Debug, Subcommand)]
+pub enum McpClientCommand {
+    /// Install or replace the ForgeRust stdio entry in project settings.
+    /// Cài hoặc thay entry stdio ForgeRust trong settings project.
+    Install(ClientArgs),
+    /// Show the ForgeRust entry status without exposing secrets.
+    /// Hiển thị trạng thái entry ForgeRust mà không lộ bí mật.
+    Status(ClientArgs),
+    /// Validate the project-local settings and executable.
+    /// Kiểm tra settings project-local và executable.
+    Doctor(ClientArgs),
+    /// Enable the project-local ForgeRust entry.
+    /// Bật entry ForgeRust project-local.
+    Enable(ClientArgs),
+    /// Disable the project-local ForgeRust entry.
+    /// Tắt entry ForgeRust project-local.
+    Disable(ClientArgs),
+    /// Remove only the ForgeRust-owned entry.
+    /// Xóa riêng entry do ForgeRust sở hữu.
+    Remove(ClientArgs),
+    /// Inspect or change client-side tool filtering when the client supports it.
+    /// Kiểm tra hoặc đổi lọc tool phía client khi client hỗ trợ.
+    Tools {
+        #[command(subcommand)]
+        command: McpClientToolsCommand,
+    },
+}
+
+/// Project-local client tool policy commands.
+/// Các lệnh policy tool project-local phía client.
+#[derive(Debug, Subcommand)]
+pub enum McpClientToolsCommand {
+    /// List the client filtering capability and configured policy.
+    /// Liệt kê khả năng lọc và policy đã cấu hình.
+    List(ClientToolArgs),
+    /// Request a client allowlist entry.
+    /// Yêu cầu thêm tool vào allowlist client.
+    Allow(ClientToolArgs),
+    /// Request a client denylist entry.
+    /// Yêu cầu thêm tool vào denylist client.
+    Deny(ClientToolArgs),
+}
+
+/// Client tool policy arguments with one bounded tool name.
+/// Đối số policy tool với một tên tool có giới hạn.
+#[derive(Debug, clap::Args)]
+pub struct ClientToolArgs {
+    #[command(flatten)]
+    pub client: ClientArgs,
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+/// Common project/client selection options for MCP settings operations.
+/// Tùy chọn chọn project/client dùng chung cho thao tác MCP settings.
+#[derive(Debug, clap::Args)]
+pub struct ClientArgs {
+    #[arg(long, conflicts_with = "project_id")]
+    pub project_root: Option<String>,
+    #[arg(long = "project-id", conflicts_with = "project_root")]
+    pub project_id: Option<u64>,
+    #[arg(long, value_parser = ["claude", "codex", "all"])]
+    pub client: String,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -130,6 +261,12 @@ pub enum McpAuditCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum McpToolsCommand {
+    /// List built-in handler keys that are safe for registry registration.
+    /// Liệt kê handler built-in an toàn để đăng ký registry.
+    Handlers {
+        #[command(subcommand)]
+        command: McpHandlersCommand,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -140,11 +277,29 @@ pub enum McpToolsCommand {
         #[command(flatten)]
         mutation: McpMutationArgs,
     },
+    /// Register one trusted built-in handler through the admin control plane.
+    /// Đăng ký một handler built-in đáng tin cậy qua control plane admin.
+    RegisterBuiltin {
+        #[arg(long)]
+        builtin: String,
+        #[arg(long)]
+        yes: bool,
+    },
     Publish(McpTransitionArgs),
     Enable(McpTransitionArgs),
     Drain(McpTransitionArgs),
     Disable(McpTransitionArgs),
     Remove(McpTransitionArgs),
+}
+
+/// Built-in handler catalog commands.
+/// Các lệnh catalog handler built-in.
+#[derive(Debug, Subcommand)]
+pub enum McpHandlersCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]

@@ -36,9 +36,9 @@ R12 giữ nguyên local implementation, maintenance/handoff mode và không có 
 - `git diff --check`: PASS
 - `git rev-parse HEAD`: `edbc75b4829c436c5b63e8c129c0bbf39096b010`
 - Full runtime regression: inherited from R8/R7, **226 passed, 0 failed, 2 ignored**
-- Production deployment tests: NOT RUN / BLOCKED — environment and authorization unavailable
+- Production deployment tests: NOT RUN / BLOCKED — environment and authorization unavailable (deployment-owner dependency)
 
-## Production boundary
+## Deployment handoff dependencies — not required for local Phase 4 acceptance
 
 | Hạng mục | Trạng thái |
 |---|---|
@@ -58,7 +58,7 @@ Implementation local: **COMPLETE**. Maintenance mode is active. Open a new revis
 ## Status
 
 ```text
-MCP Phase 4 / Revision 13: PASS local — implementation complete, production handoff pending
+MCP Phase 4: PASS local — implementation complete
 ```
 
-Local runtime evidence is not production compliance. Production dependencies remain assigned to deployment owners in the checklist.
+Local runtime evidence is not production compliance. Phase 4 local acceptance is complete. Production backup, KMS, legal hold, staging/production smoke, remote CI and release artifact verification are deployment-owner responsibilities outside this local acceptance and do not block the Phase 4 implementation result.

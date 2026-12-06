@@ -4,8 +4,7 @@
 use sha2::{Digest, Sha256};
 use sqlx::{MySqlPool, Row};
 
-use super::{error::SkillError, source_loader};
-use crate::modules::files::service::FileService;
+use super::error::SkillError;
 
 /// Maximum skill content bytes returned by one load operation.
 /// Số byte content skill tối đa được trả trong một lần load.
@@ -123,12 +122,9 @@ pub async fn load(
     {
         return Err(SkillError::PathEscapesRoot);
     }
-    let file_backed = source_path.ends_with("SKILL.md");
-    let content = if file_backed {
-        read_source(pool, skill_project, &source_path, None).await?
-    } else {
-        projected_content
-    };
+    // MCP loads the verified ingest snapshot; source files are only used by ingest/refresh.
+    // MCP tải snapshot ingest đã xác minh; source file chỉ dùng cho ingest/refresh.
+    let content = projected_content;
     if content.len() > MAX_CONTENT_BYTES {
         return Err(SkillError::SizeLimit);
     }
@@ -147,22 +143,9 @@ pub async fn load(
             let relative_path: String = row
                 .try_get("relative_path")
                 .map_err(|e| SkillError::Repository(e.to_string()))?;
-            let body: String = if file_backed {
-                let directory = source_path.strip_suffix("SKILL.md").unwrap_or_default();
-                if !relative_path.starts_with(&format!("{directory}references/")) {
-                    return Err(SkillError::PathEscapesRoot);
-                }
-                read_source(
-                    pool,
-                    skill_project,
-                    &relative_path,
-                    Some(MAX_REFERENCE_BYTES - total_reference_bytes),
-                )
-                .await?
-            } else {
-                row.try_get("content")
-                    .map_err(|e| SkillError::Repository(e.to_string()))?
-            };
+            let body: String = row
+                .try_get("content")
+                .map_err(|e| SkillError::Repository(e.to_string()))?;
             let stored: String = row
                 .try_get("content_checksum")
                 .map_err(|e| SkillError::Repository(e.to_string()))?;
@@ -199,35 +182,6 @@ pub async fn load(
         content,
         references,
     })
-}
-
-/// Read a verified catalog locator through the loader for its own scope.
-/// Đọc đường dẫn trong catalog qua loader của đúng phạm vi.
-async fn read_source(
-    pool: &MySqlPool,
-    project_id: Option<u64>,
-    path: &str,
-    reference_budget: Option<usize>,
-) -> Result<String, SkillError> {
-    use source_loader::SkillSourceError;
-    let maximum = reference_budget.unwrap_or(MAX_CONTENT_BYTES);
-    let result = match project_id {
-        Some(id) => {
-            source_loader::load_project(&FileService::new(pool.clone()), id, path, maximum).await
-        }
-        None => match source_loader::configured_global_root() {
-            Ok(root) => source_loader::load_global_bounded(&root, path, maximum).await,
-            Err(error) => Err(error),
-        },
-    };
-    let bytes = result.map_err(|error| match error {
-        SkillSourceError::SizeLimit if reference_budget.is_some() => SkillError::ReferenceSizeLimit,
-        SkillSourceError::SizeLimit => SkillError::SizeLimit,
-        SkillSourceError::NotFound => SkillError::SourceNotFound,
-        SkillSourceError::InvalidPath => SkillError::PathEscapesRoot,
-        _ => SkillError::SourceUnavailable,
-    })?;
-    String::from_utf8(bytes).map_err(|_| SkillError::SourceUnavailable)
 }
 
 /// Compute the server-side checksum used for load evidence verification.

@@ -1,9 +1,12 @@
 .agents
 .env
-.env.example
+!.env.example
 .forgerust
 .git
 .gitignore
+.cmp.json
+.claude
+.codex
 ARCHITECTURE.md
 Cargo.lock
 Cargo.toml

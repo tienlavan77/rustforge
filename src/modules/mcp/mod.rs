@@ -8,7 +8,7 @@ pub mod error;
 pub mod http;
 mod integrity;
 mod operations;
-mod persistence;
+pub(crate) mod persistence;
 mod policy;
 pub mod registry;
 pub mod server;

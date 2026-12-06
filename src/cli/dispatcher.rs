@@ -26,7 +26,7 @@ pub async fn dispatch(command: CliCommand) {
             }
         }
         CliCommand::Mcp { command } => {
-            if let Err(error) = crate::cli::commands::mcp::admin_execute(command).await {
+            if let Err(error) = crate::cli::commands::mcp::execute_command(command).await {
                 eprintln!("MCP admin command failed: {error}");
                 std::process::exit(1);
             }

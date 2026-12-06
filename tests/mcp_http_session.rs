@@ -9,8 +9,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use forgerust::modules::mcp::{http::HttpRegistryAction, registry::RegistryActor};
 use serde_json::{Value, json};
-use support::{DEADLINE, Fixture, Http, path, request};
-use uuid::Uuid;
+use support::{DEADLINE, Fixture, Http, path, request, test_tmp_root};
 
 /// Preserve the old HTTP list until explicit refresh, then expose real lifecycle status.
 /// Giữ danh sách HTTP cũ đến khi refresh rõ ràng rồi trả trạng thái vòng đời thật.
@@ -19,7 +18,7 @@ async fn http_snapshot_stale_refresh() {
     let mut fixture = Fixture::new().await;
     let user = fixture.user(true).await;
     let token = fixture.token(user, false);
-    let root = std::env::temp_dir().join(format!("mcp-snapshot-{}", Uuid::new_v4()));
+    let root = test_tmp_root("mcp-snapshot");
     let project = fixture.project(&root).await;
     let http = Http::serve(fixture.state.clone()).await;
     let id = http.open(&token, Some(project)).await;

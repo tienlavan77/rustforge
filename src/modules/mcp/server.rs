@@ -138,10 +138,21 @@ impl Session {
 pub async fn run_stdio(pool: MySqlPool, project_id: Option<u64>) -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::BufWriter::new(io::stdout());
-    let mut state = McpServerState {
-        registry: bootstrap_registry(),
-    };
+    let (revision, definitions, _rules) = super::persistence::initialize(&pool)
+        .await
+        .map_err(|_| io::Error::other("MCP registry unavailable"))?;
+    let registry = ToolRegistry::new()
+        .project(revision, definitions)
+        .map_err(|_| io::Error::other("MCP registry contains invalid definitions"))?;
+    let mut state = McpServerState { registry };
     let mut session = Session::new(project_id, &state.registry);
+    let visible = super::persistence::stdio_visible_names(&pool, project_id)
+        .await
+        .map_err(|_| io::Error::other("MCP project policy unavailable"))?;
+    session
+        .snapshot
+        .tools
+        .retain(|name, _| visible.contains(name));
     let mut frame = Vec::new();
     loop {
         frame.clear();
@@ -218,10 +229,10 @@ pub(super) fn skill_policy() -> ToolPolicy {
     }
 }
 
-/// Build the deterministic Phase 1 registry for each MCP server.
-/// Tạo registry Phase 1 ổn định cho mỗi server MCP.
-pub(super) fn bootstrap_registry() -> ToolRegistry {
-    let definitions = [
+/// Build the trusted built-in catalog; active state is loaded from persistence at runtime.
+/// Tạo catalog built-in đáng tin cậy; trạng thái active được nạp từ persistence lúc chạy.
+pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
+    [
         (
             "skills_discover",
             ToolHandler::SkillsDiscover,
@@ -260,8 +271,14 @@ pub(super) fn bootstrap_registry() -> ToolRegistry {
             status: ToolStatus::Enabled,
             handler,
         }
-    });
-    ToolRegistry::bootstrap(definitions).expect("static MCP tool definitions must be valid")
+    })
+    .collect()
+}
+
+/// Build a deterministic registry from the trusted catalog for unit and HTTP adapters.
+/// Tạo registry ổn định từ catalog đáng tin cậy cho unit test và HTTP adapter.
+pub(super) fn bootstrap_registry() -> ToolRegistry {
+    ToolRegistry::bootstrap(builtin_definitions()).expect("trusted MCP catalog must be valid")
 }
 
 /// Map registry failures to stable MCP tool errors without exposing internals.

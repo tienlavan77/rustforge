@@ -42,6 +42,27 @@ pub enum ToolHandler {
     SkillsDiscoverAndLoad,
 }
 
+/// Resolve only handlers compiled into the trusted ForgeRust binary.
+/// Chỉ phân giải handler đã biên dịch trong binary ForgeRust đáng tin cậy.
+pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
+    match key {
+        "skills_discover" => Some(ToolHandler::SkillsDiscover),
+        "skills_load" => Some(ToolHandler::SkillsLoad),
+        "skills_discover_and_load" => Some(ToolHandler::SkillsDiscoverAndLoad),
+        _ => None,
+    }
+}
+
+/// Return the stable allowlisted key persisted in the registry.
+/// Trả về key allowlist ổn định được lưu trong registry.
+pub fn handler_key(handler: ToolHandler) -> &'static str {
+    match handler {
+        ToolHandler::SkillsDiscover => "skills_discover",
+        ToolHandler::SkillsLoad => "skills_load",
+        ToolHandler::SkillsDiscoverAndLoad => "skills_discover_and_load",
+    }
+}
+
 /// Immutable definition and schema evidence for one tool version.
 /// Định nghĩa bất biến và bằng chứng schema của một phiên bản tool.
 #[derive(Debug, Clone, PartialEq)]

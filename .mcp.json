@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "forgerust": {
+      "args": [
+        "mcp-server",
+        "--project-id",
+        "10"
+      ],
+      "command": "/home/tienlavan/.local/bin/forgerust",
+      "type": "stdio"
+    }
+  }
+}

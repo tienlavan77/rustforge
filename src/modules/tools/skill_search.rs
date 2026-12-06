@@ -77,34 +77,40 @@ pub async fn search(
     validate(&request)?;
     let terms = normalize(&request.query);
     let skills = repository::find_active_for_search(pool, request.project_id).await?;
-    let mut candidates = skills
-        .into_iter()
+    let mut global = skills
+        .iter()
+        .filter(|skill| skill.project_id.is_none())
+        .cloned()
         .filter(|skill| valid_current(skill))
         .filter(|skill| matches_filters(skill, &request))
-        .filter_map(|skill| rank(skill, &terms))
+        .filter_map(|skill| rank(skill, &terms, &request))
         .collect::<Vec<_>>();
-    let mut effective: std::collections::BTreeMap<(String, String), SkillSearchResult> =
-        std::collections::BTreeMap::new();
-    for candidate in candidates {
-        let key = (candidate.slug.clone(), candidate.version.clone());
-        match effective.get(&key) {
-            Some(current) if current.project_id.is_some() => {}
-            _ => {
-                effective.insert(key, candidate);
-            }
-        }
-    }
-    let mut candidates = effective.into_values().collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
+    let mut project = skills
+        .into_iter()
+        .filter(|skill| skill.project_id == request.project_id)
+        .filter(|skill| valid_current(skill))
+        .filter(|skill| matches_filters(skill, &request))
+        .filter_map(|skill| rank(skill, &terms, &request))
+        .collect::<Vec<_>>();
+    let order = |left: &SkillSearchResult, right: &SkillSearchResult| {
         right
             .score
             .cmp(&left.score)
-            .then_with(|| precedence(&right.project_id).cmp(&precedence(&left.project_id)))
             .then_with(|| right.priority.cmp(&left.priority))
             .then_with(|| left.slug.cmp(&right.slug))
             .then_with(|| left.version.cmp(&right.version))
             .then_with(|| left.skill_id.cmp(&right.skill_id))
-    });
+    };
+    global.sort_by(order);
+    project.sort_by(order);
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for candidate in global.into_iter().chain(project.into_iter()) {
+        let key = (candidate.slug.clone(), candidate.version.clone());
+        if seen.insert(key) {
+            candidates.push(candidate);
+        }
+    }
     candidates.truncate(request.limit as usize);
     for result in &mut candidates {
         let refs = repository::find_references_by_skill_id(pool, result.skill_id).await?;
@@ -172,45 +178,16 @@ fn valid_current(skill: &Skill) -> bool {
             .all(|value| value.is_ascii_hexdigit())
 }
 
-/// Apply declared language and task metadata filters without semantic inference.
-/// Áp dụng filter language/task đã khai báo, không suy luận semantic.
+/// Treat language and task metadata as ranking evidence instead of hard exclusion.
+/// Xem metadata language/task là evidence xếp hạng thay vì loại cứng.
 fn matches_filters(skill: &Skill, request: &SkillSearchRequest) -> bool {
-    let values = |field: &Option<Value>| {
-        field
-            .as_ref()
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    request
-        .language
-        .as_ref()
-        .map(|filter| {
-            values(&skill.languages)
-                .iter()
-                .any(|item| item == &filter.to_lowercase())
-        })
-        .unwrap_or(true)
-        && request
-            .task
-            .as_ref()
-            .map(|filter| {
-                values(&skill.tasks)
-                    .iter()
-                    .any(|item| item == &filter.to_lowercase())
-            })
-            .unwrap_or(true)
+    let _ = (skill, request);
+    true
 }
 
 /// Rank one skill from evidence-bearing metadata and content fields.
 /// Xếp hạng một skill từ metadata và content có evidence.
-fn rank(skill: Skill, terms: &[String]) -> Option<SkillSearchResult> {
+fn rank(skill: Skill, terms: &[String], request: &SkillSearchRequest) -> Option<SkillSearchResult> {
     let fields = [
         ("slug", skill.slug.to_lowercase(), 100),
         ("name", skill.name.to_lowercase(), 95),
@@ -222,10 +199,12 @@ fn rank(skill: Skill, terms: &[String]) -> Option<SkillSearchResult> {
     ];
     let mut matched = Vec::new();
     let mut score = 0;
+    let mut any_term = false;
     for term in terms {
         let mut found = false;
         for (field, value, weight) in &fields {
             if value.contains(term) {
+                any_term = true;
                 found = true;
                 score += *weight;
                 if !matched.iter().any(|item| item == field) {
@@ -234,8 +213,23 @@ fn rank(skill: Skill, terms: &[String]) -> Option<SkillSearchResult> {
             }
         }
         if !found {
-            return None;
+            score -= 1;
         }
+    }
+    // Declared filters only add evidence; missing metadata never removes a candidate.
+    // Filter khai báo chỉ cộng evidence; metadata thiếu không loại candidate.
+    for (filter, field) in [
+        (&request.language, &skill.languages),
+        (&request.task, &skill.tasks),
+    ] {
+        if let Some(filter) = filter
+            && json_text(field).contains(&filter.to_lowercase())
+        {
+            score += 20;
+        }
+    }
+    if !any_term || score <= 0 {
+        return None;
     }
     Some(SkillSearchResult {
         skill_id: skill.id,
@@ -263,12 +257,6 @@ fn json_text(value: &Option<Value>) -> String {
         .map(Value::to_string)
         .unwrap_or_default()
         .to_lowercase()
-}
-
-/// Prefer project-scoped skills over global skills in deterministic ordering.
-/// Ưu tiên skill project hơn skill global trong thứ tự deterministic.
-fn precedence(project_id: &Option<u64>) -> u8 {
-    u8::from(project_id.is_some())
 }
 
 /// Validate a reference lifecycle row before exposing its evidence.

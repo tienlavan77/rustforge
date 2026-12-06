@@ -1,6 +1,12 @@
 # ForgeRust MCP Phase 4 Production Runbook
 
-Revision: 13 (final local acceptance)
+Revision: 14 (final local acceptance)
+
+## Local implementation acceptance
+
+The MCP Phase 4 implementation is complete when the repository acceptance matrix and runtime regression pass. This local result covers registry/policy/audit persistence, Admin v1 authorization, project isolation, HTTP/stdio transport, SSE, readiness/drain, rate limits, integrity/export/archive and isolated restore/reconciliation.
+
+Local acceptance status: **PASS local — implementation complete**.
 
 ## Startup and migrations
 
@@ -19,6 +25,10 @@ Body 1 MiB for agent messages, 16 KiB aggregate headers, 256 sessions, 64 SSE ev
 `/api/mcp/admin/v1/audit/export` is a bounded logical redacted export. `/api/mcp/admin/v1/audit/verify` is read-only integrity verification. `/api/mcp/admin/v1/backup` returns metadata only. Physical backup, encryption keys, retention archive and restore access belong to the database/deployment operator; no dump, password, JWT, private key, SQL, absolute path or skill content is returned through MCP.
 
 Retention deletion/archival enforcement is deferred. Audit history is append-only in the application path; any future deletion requires a separately approved control-plane operation and verification/hold policy.
+
+## Production deployment prerequisites
+
+Production backup provider, KMS/encryption/rotation, immutable retention/legal hold, staging/production smoke, deployment alert routing, remote exact-SHA CI and release artifact verification are owned by deployment/database/security/release owners. These prerequisites are outside local Phase 4 acceptance and must not change the local implementation status.
 
 ## Ownership and preflight handoff
 

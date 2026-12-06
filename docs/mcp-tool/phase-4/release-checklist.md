@@ -1,8 +1,12 @@
 # ForgeRust MCP Phase 4 Release Checklist
 
-Revision: 13
+Revision: 14
 
 This checklist separates repository evidence from deployment-owner evidence. It contains no credentials, dumps or private key material.
+
+## A. Required for local MCP implementation acceptance
+
+All rows in this section must be PASS for local acceptance.
 
 | Check | Evidence | Status | Owner/dependency |
 |---|---|---|---|
@@ -26,6 +30,10 @@ This checklist separates repository evidence from deployment-owner evidence. It 
 | Rollback compatibility | recovery smoke | PASS isolated | ForgeRust |
 | Full regression | `cargo test --all-targets --no-fail-fast -- --test-threads=1` | PASS local | ForgeRust |
 | Remote CI/release commit | Not run/requested | NOT RUN | Release owner |
+
+## B. Required before production deployment
+
+The following dependencies do not block local Phase 4 acceptance and remain owner-controlled.
 
 ## Revision 9 deployment-owner preflight
 
@@ -72,6 +80,6 @@ Alert backends must never receive Authorization, JWT, database URL, SQL, source 
 | CI/release | release owner | each release | authorized exact-SHA run |
 
 
-## Revision 13 closure
+## Revision 14 closure
 
-Local implementation and acceptance are complete. Keep all production rows as `NOT RUN`, `BLOCKED` or `DEFERRED` until deployment owners provide redacted evidence outside this repository.
+Local implementation and acceptance are complete. Keep production rows as `NOT RUN`, `BLOCKED` or `DEFERRED` until deployment owners provide redacted evidence outside this repository; these rows do not change the local PASS status.

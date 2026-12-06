@@ -1,0 +1,9 @@
+approvals_reviewer = "auto_review"
+
+[mcp_servers.forgerust]
+args = [
+    "mcp-server",
+    "--project-id",
+    "10",
+]
+command = "/home/tienlavan/.local/bin/forgerust"

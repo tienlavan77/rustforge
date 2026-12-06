@@ -1,0 +1,1 @@
+-- Project exposure uses existing mcp_tool_policies rows; no separate table.

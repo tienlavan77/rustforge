@@ -6,8 +6,7 @@ mod support;
 
 use axum::http::{Method, StatusCode};
 use serde_json::{Value, json};
-use support::{Fixture, Http, SESSIONS, path};
-use uuid::Uuid;
+use support::{Fixture, Http, SESSIONS, path, test_tmp_root};
 
 /// Verify rejected credentials, rechecked roles and ownership on every session operation.
 /// Kiểm tra credential bị từ chối, role được kiểm tra lại và chủ phiên trên mọi thao tác.
@@ -21,7 +20,7 @@ async fn http_auth_boundary() {
     let expired = fixture.token(owner, true);
     let other = fixture.token(outsider, false);
     let regular = fixture.token(non_admin, false);
-    let root = std::env::temp_dir().join(format!("mcp-auth-{}", Uuid::new_v4()));
+    let root = test_tmp_root("mcp-auth");
     let project = fixture.project(&root).await;
     let http = Http::serve(fixture.state.clone()).await;
     for credential in [None, Some("malformed-credential"), Some(expired.as_str())] {

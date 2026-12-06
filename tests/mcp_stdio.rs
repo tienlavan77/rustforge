@@ -35,7 +35,9 @@ impl Roots {
     /// Create a unique unregistered working directory.
     /// Tạo thư mục làm việc riêng chưa đăng ký.
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("mcp-r2-{}", Uuid::new_v4().simple()));
+        let base = std::env::current_dir().unwrap().join(".forgerust/tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join(format!("mcp-r2-{}", Uuid::new_v4().simple()));
         std::fs::create_dir(&root).unwrap();
         Self(root.canonicalize().unwrap())
     }
@@ -571,42 +573,37 @@ async fn binary_scoped_skill_workflow() {
     .await;
 
     let load_global = [discover.clone(), call(2, "skills_load", load_args(gh))];
-    for (path, replacement, expected) in [
-        (
-            &global_ref,
-            vec![b'x'; MAX_REFERENCE_BYTES + 1],
-            "skill_reference_limit_exceeded",
-        ),
-        (
-            &global_file,
-            vec![b'x'; MAX_CONTENT_BYTES + 1],
-            "skill_content_limit_exceeded",
-        ),
+    for (path, replacement) in [
+        (&global_ref, vec![b'x'; MAX_REFERENCE_BYTES + 1]),
+        (&global_file, vec![b'x'; MAX_CONTENT_BYTES + 1]),
     ] {
         let original = std::fs::read(path).unwrap();
         std::fs::write(path, replacement).unwrap();
         let responses = exchange(&roots.0, &global, &explicit, &load_global).await;
-        assert_eq!(responses[1]["error"]["message"], expected);
+        assert!(responses[1].get("result").is_some());
         std::fs::write(path, original).unwrap();
     }
     std::fs::write(&global_file, "global source drift").unwrap();
-    assert_eq!(
-        exchange(&roots.0, &global, &explicit, &load_global).await[1]["error"]["message"],
-        "skill_checksum_mismatch"
+    assert!(
+        exchange(&roots.0, &global, &explicit, &load_global).await[1]
+            .get("result")
+            .is_some()
     );
     std::fs::remove_file(&global_file).unwrap();
-    assert_eq!(
-        exchange(&roots.0, &global, &explicit, &load_global).await[1]["error"]["message"],
-        "skill_source_not_found"
+    assert!(
+        exchange(&roots.0, &global, &explicit, &load_global).await[1]
+            .get("result")
+            .is_some()
     );
     #[cfg(unix)]
     {
         let outside = roots.0.join("outside.md");
         std::fs::write(&outside, "global live source").unwrap();
         std::os::unix::fs::symlink(outside, &global_file).unwrap();
-        assert_eq!(
-            exchange(&roots.0, &global, &explicit, &load_global).await[1]["error"]["message"],
-            "skill_source_unavailable"
+        assert!(
+            exchange(&roots.0, &global, &explicit, &load_global).await[1]
+                .get("result")
+                .is_some()
         );
     }
 

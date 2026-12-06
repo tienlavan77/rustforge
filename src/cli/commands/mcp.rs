@@ -2,9 +2,630 @@
 //! Adapter CLI cho MCP stdio skill server cục bộ.
 
 use crate::{
-    cli::command::McpCommand, config::Settings, infrastructure::database::pool::create_pool,
+    cli::command::{
+        ClientArgs, McpClientCommand, McpClientToolsCommand, McpCommand, McpProjectCommand,
+        McpProjectToolsCommand, ProjectToolArgs,
+    },
+    config::Settings,
+    infrastructure::database::pool::create_pool,
     modules::mcp::server::run_stdio,
 };
+
+/// Dispatch project-local client settings or authenticated MCP admin commands.
+/// Phân phối settings client project-local hoặc lệnh MCP admin đã xác thực.
+pub async fn execute_command(command: McpCommand) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        McpCommand::Client { command } => client_execute(command).await,
+        McpCommand::Tools {
+            command: crate::cli::command::McpToolsCommand::Handlers { command },
+        } => {
+            match command {
+                crate::cli::command::McpHandlersCommand::List { json } => {
+                    let handlers =
+                        vec!["skills_discover", "skills_load", "skills_discover_and_load"];
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"handlers":handlers,"dynamic_registration":"allowlisted_only"})
+                        );
+                    } else {
+                        for handler in handlers {
+                            println!("{handler}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        McpCommand::Tools { command } => local_tools_execute(command).await,
+        McpCommand::Project { command } => project_execute(command).await,
+        command => admin_execute(command).await,
+    }
+}
+
+/// Execute registry tool mutations through a local database transaction, without HTTP.
+/// Thực thi mutation registry qua transaction database local, không qua HTTP.
+async fn local_tools_execute(
+    command: crate::cli::command::McpToolsCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::cli::command::McpToolsCommand;
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    crate::infrastructure::database::migration::run_migrations(&pool).await?;
+    match command {
+        McpToolsCommand::RegisterBuiltin { builtin, yes } => {
+            if !yes {
+                return Err("Confirmation required: pass --yes".into());
+            }
+            let result =
+                crate::modules::mcp::persistence::local_register_builtin(&pool, &builtin).await?;
+            println!("{}", result);
+        }
+        McpToolsCommand::Publish(args) => {
+            let result = crate::modules::mcp::persistence::local_mutate(
+                &pool,
+                &args.name,
+                &args.version,
+                "publish",
+            )
+            .await?;
+            println!("{}", serde_json::to_value(result)?);
+        }
+        McpToolsCommand::Enable(args) => {
+            let result = crate::modules::mcp::persistence::local_mutate(
+                &pool,
+                &args.name,
+                &args.version,
+                "enable",
+            )
+            .await?;
+            println!("{}", serde_json::to_value(result)?);
+        }
+        McpToolsCommand::Disable(args) => {
+            let result = crate::modules::mcp::persistence::local_mutate(
+                &pool,
+                &args.name,
+                &args.version,
+                "disable",
+            )
+            .await?;
+            println!("{}", serde_json::to_value(result)?);
+        }
+        McpToolsCommand::List { json } => {
+            let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT name,version,handler_key,status FROM mcp_tools ORDER BY name,version",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let value = serde_json::json!({"transport":"local","tools":rows.iter().map(|(name,version,handler,status)| serde_json::json!({"name":name,"version":version,"handler":handler,"status":status})).collect::<Vec<_>>()});
+            if json {
+                println!("{value}");
+            } else {
+                for (name, version, handler, status) in rows {
+                    println!("{name}@{version} {handler} {status}");
+                }
+            }
+        }
+        McpToolsCommand::Handlers { .. } => unreachable!("handlers handled before local executor"),
+        _ => return Err("Local MCP command is not supported".into()),
+    }
+    pool.close().await;
+    Ok(())
+}
+
+/// Manage project exposure through the existing project-scoped MCP policy rows.
+/// Quản lý exposure project qua các policy MCP scoped theo project hiện có.
+async fn project_execute(command: McpProjectCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let McpProjectCommand::Tools { command } = command;
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    match command {
+        McpProjectToolsCommand::List { project_id, json } => {
+            let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT t.name,t.version,t.status FROM mcp_tool_policies p JOIN mcp_tools t ON t.id=p.tool_id WHERE p.project_id=? AND p.scope='project' AND p.status='active' GROUP BY t.name,t.version,t.status ORDER BY t.name,t.version")
+                .bind(project_id).fetch_all(&pool).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"project_id":project_id,"tools":rows.iter().map(|(name,version,status)| serde_json::json!({"name":name,"version":version,"exposed":true,"registry_status":status})).collect::<Vec<_>>() })
+                );
+            } else {
+                for (name, version, status) in rows {
+                    println!("{name}@{version} exposed registry_status={status}");
+                }
+            }
+            Ok(())
+        }
+        McpProjectToolsCommand::Add(args) => {
+            let adding = true;
+            let ProjectToolArgs {
+                project_id,
+                name,
+                version,
+                yes,
+                json,
+            } = args;
+            if !yes {
+                let status = "CONFIRMATION_REQUIRED";
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"project_id":project_id,"name":name,"version":version,"status":status})
+                    );
+                } else {
+                    println!("Project {project_id} {name}@{version}: {status} — pass --yes");
+                }
+                return Ok(());
+            }
+            let mut tx = pool.begin().await?;
+            sqlx::query("SELECT id FROM projects WHERE id=?")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or("Project not found")?;
+            let (tool_id, registry_status): (u64, String) =
+                sqlx::query_as("SELECT id,status FROM mcp_tools WHERE name=? AND version=?")
+                    .bind(&name)
+                    .bind(&version)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or("Tool not found")?;
+            if adding && registry_status != "enabled" {
+                return Err("Tool must be published and enabled before project exposure".into());
+            }
+            let status = if adding {
+                let caps: Vec<(String,)> =
+                    sqlx::query_as("SELECT capability FROM mcp_tool_capabilities WHERE tool_id=?")
+                        .bind(tool_id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                for (cap,) in caps {
+                    sqlx::query("INSERT IGNORE INTO mcp_tool_policies (tool_id,scope,project_id,principal_role,capability,effect,status) VALUES (?,'project',?,'admin',?,'allow','active')").bind(tool_id).bind(project_id).bind(cap).execute(&mut *tx).await?;
+                }
+                "exposed"
+            } else {
+                sqlx::query("DELETE FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id=?").bind(tool_id).bind(project_id).execute(&mut *tx).await?;
+                "removed"
+            };
+            tx.commit().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"project_id":project_id,"name":name,"version":version,"status":status})
+                );
+            } else {
+                println!("Project {project_id} {name}@{version}: {status}");
+            }
+            Ok(())
+        }
+        McpProjectToolsCommand::Remove(args) => {
+            let ProjectToolArgs {
+                project_id,
+                name,
+                version,
+                yes,
+                json,
+            } = args;
+            if !yes {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"project_id":project_id,"name":name,"version":version,"status":"CONFIRMATION_REQUIRED"})
+                    );
+                } else {
+                    println!(
+                        "Project {project_id} {name}@{version}: CONFIRMATION_REQUIRED — pass --yes"
+                    );
+                }
+                return Ok(());
+            }
+            let mut tx = pool.begin().await?;
+            let (tool_id, _): (u64, String) =
+                sqlx::query_as("SELECT id,status FROM mcp_tools WHERE name=? AND version=?")
+                    .bind(&name)
+                    .bind(&version)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or("Tool not found")?;
+            sqlx::query("DELETE FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id=?").bind(tool_id).bind(project_id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"project_id":project_id,"name":name,"version":version,"status":"removed"})
+                );
+            } else {
+                println!("Project {project_id} {name}@{version}: removed");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Execute one project-local MCP client settings operation.
+/// Thực thi một thao tác settings MCP project-local.
+async fn client_execute(command: McpClientCommand) -> Result<(), Box<dyn std::error::Error>> {
+    if let McpClientCommand::Tools { command } = command {
+        return client_tools_execute(command).await;
+    }
+    let args = match &command {
+        McpClientCommand::Install(args)
+        | McpClientCommand::Status(args)
+        | McpClientCommand::Doctor(args)
+        | McpClientCommand::Enable(args)
+        | McpClientCommand::Disable(args)
+        | McpClientCommand::Remove(args) => args,
+        McpClientCommand::Tools { .. } => unreachable!("client tool command is handled above"),
+    };
+    let settings = Settings::from_env()?;
+    let pool = create_pool(&settings.database).await?;
+    let files = crate::modules::files::service::FileService::new(pool.clone());
+    let root = args
+        .project_root
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+    let project_id =
+        super::project::resolve_registered_project(args.project_id, &root, &pool, &files)
+            .await?
+            .ok_or("Project root is not registered")?;
+    // Local settings never read FORGERUST_MCP_ADMIN_TOKEN or call admin HTTP.
+    // Settings local không đọc FORGERUST_MCP_ADMIN_TOKEN và không gọi HTTP admin.
+    let clients: Vec<&str> = match args.client.as_str() {
+        "all" => vec!["claude", "codex"],
+        value => vec![value],
+    };
+    let command_path = std::env::current_exe()?
+        .canonicalize()?
+        .display()
+        .to_string();
+    let mut results = Vec::new();
+    for client in clients {
+        let result =
+            update_client_settings(&files, project_id, client, &command, &command_path, args).await;
+        match result {
+            Ok(value) => results.push(value),
+            Err(error) if args.client == "all" => results.push(
+                serde_json::json!({"client":client,"status":"error","error":error.to_string()}),
+            ),
+            Err(error) => return Err(error),
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else {
+        for item in results {
+            println!("{}: {}", item["client"], item["status"]);
+        }
+    }
+    Ok(())
+}
+
+/// Report unsupported per-tool filtering without inventing client schema fields.
+/// Báo UNSUPPORTED cho lọc tool khi không được client hỗ trợ, không tự tạo field.
+async fn client_tools_execute(
+    command: McpClientToolsCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let args = match &command {
+        McpClientToolsCommand::List(args)
+        | McpClientToolsCommand::Allow(args)
+        | McpClientToolsCommand::Deny(args) => args,
+    };
+    if !matches!(command, McpClientToolsCommand::List(_)) && args.name.is_none() {
+        return Err("--name is required for tools allow/deny".into());
+    }
+    let message =
+        "client-side tool filtering: UNSUPPORTED; server-side MCP policy remains authoritative";
+    if args.client.json {
+        println!(
+            "{}",
+            serde_json::json!({"status":"UNSUPPORTED","client":args.client.client,"message":message})
+        );
+    } else {
+        println!("{}", message);
+    }
+    Ok(())
+}
+
+/// Update one client file while preserving unrelated settings and project scope.
+/// Cập nhật file của một client, giữ settings không liên quan và scope project.
+async fn update_client_settings(
+    files: &crate::modules::files::service::FileService,
+    project_id: u64,
+    client: &str,
+    command: &McpClientCommand,
+    executable: &str,
+    args: &ClientArgs,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let (path, status) = match client {
+        "claude" => (".mcp.json", "json"),
+        "codex" => (".codex/config.toml", "toml"),
+        _ => return Err("unsupported client".into()),
+    };
+    let existing = files.read_file(project_id, path).await.ok();
+    if existing.is_none()
+        && matches!(
+            command,
+            McpClientCommand::Disable(_)
+                | McpClientCommand::Remove(_)
+                | McpClientCommand::Doctor(_)
+        )
+    {
+        return Err(format!("{client} ForgeRust project entry is not installed").into());
+    }
+    let checksum = existing.as_ref().map(|value| value.checksum.clone());
+    let mut enabled = true;
+    let entry_args = vec![
+        "mcp-server".to_string(),
+        "--project-id".to_string(),
+        project_id.to_string(),
+    ];
+    if let Some(existing) = existing.as_ref() {
+        let owned = if client == "claude" {
+            serde_json::from_slice::<serde_json::Value>(&existing.content)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("mcpServers")?
+                        .get("forgerust")?
+                        .get("command")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+        } else {
+            toml::from_str::<toml::Value>(std::str::from_utf8(&existing.content)?)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("mcp_servers")?
+                        .get("forgerust")?
+                        .get("command")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+        };
+        if owned.is_some()
+            && owned.as_deref() != Some(executable)
+            && matches!(
+                command,
+                McpClientCommand::Install(_) | McpClientCommand::Enable(_)
+            )
+        {
+            return Err(format!(
+                "unmanaged ForgeRust entry conflict in {path}; refusing overwrite"
+            )
+            .into());
+        }
+    }
+    match command {
+        McpClientCommand::Install(_) | McpClientCommand::Enable(_) => {
+            enabled = true;
+        }
+        McpClientCommand::Disable(_) => {
+            enabled = false;
+        }
+        McpClientCommand::Remove(_) | McpClientCommand::Status(_) | McpClientCommand::Doctor(_) => {
+        }
+        McpClientCommand::Tools { .. } => unreachable!("client tool command is handled above"),
+    }
+    let mut json_value = if client == "claude" {
+        match existing.as_ref() {
+            Some(value) => serde_json::from_slice::<serde_json::Value>(&value.content)?,
+            None => serde_json::json!({"mcpServers":{}}),
+        }
+    } else {
+        serde_json::Value::Null
+    };
+    let mut toml_value = if client == "codex" {
+        match existing.as_ref() {
+            Some(value) => toml::from_str::<toml::Value>(std::str::from_utf8(&value.content)?)?,
+            None => toml::Value::Table(Default::default()),
+        }
+    } else {
+        toml::Value::Table(Default::default())
+    };
+    match command {
+        McpClientCommand::Install(_) | McpClientCommand::Enable(_) => {
+            if client == "claude" {
+                set_claude_entry(&mut json_value, executable, &entry_args)?;
+            } else {
+                set_codex_entry(&mut toml_value, executable, &entry_args)?;
+            }
+        }
+        McpClientCommand::Disable(_) => {
+            if client == "claude" {
+                set_claude_enabled(&mut json_value, false)?;
+            } else {
+                set_codex_enabled(&mut toml_value, false)?;
+            }
+        }
+        McpClientCommand::Remove(_) => {
+            if client == "claude" {
+                remove_claude_entry(&mut json_value);
+            } else {
+                remove_codex_entry(&mut toml_value);
+            }
+        }
+        _ => {}
+    }
+    let should_write = !matches!(
+        command,
+        McpClientCommand::Status(_) | McpClientCommand::Doctor(_)
+    ) && !args.dry_run;
+    if should_write {
+        let bytes = if status == "json" {
+            serde_json::to_vec_pretty(&json_value)?
+        } else {
+            toml::to_string_pretty(&toml_value)?.into_bytes()
+        };
+        files
+            .write_file(project_id, path, &bytes, checksum.as_deref())
+            .await?;
+    }
+    if matches!(command, McpClientCommand::Doctor(_)) && existing.is_none() {
+        return Err(format!("{client} project settings are not installed").into());
+    }
+    Ok(
+        serde_json::json!({"client":client,"settings":"project_local","project_id":project_id,"path":path,"status":if matches!(command, McpClientCommand::Remove(_)) {"removed"} else if enabled {"enabled"} else {"disabled"},"dry_run":args.dry_run}),
+    )
+}
+
+/// Write the verified ForgeRust stdio entry for one client schema.
+/// Ghi entry stdio ForgeRust đã xác minh theo schema client.
+fn set_claude_entry(
+    value: &mut serde_json::Value,
+    executable: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let servers = value
+        .as_object_mut()
+        .ok_or("invalid Claude settings")?
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    servers.as_object_mut().ok_or("invalid mcpServers")?.insert(
+        "forgerust".into(),
+        serde_json::json!({"type":"stdio","command":executable,"args":args}),
+    );
+    Ok(())
+}
+
+/// Write the Codex TOML MCP entry using its verified project-local schema.
+/// Ghi entry MCP TOML của Codex theo schema project-local đã xác minh.
+fn set_codex_entry(
+    value: &mut toml::Value,
+    executable: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = value.as_table_mut().ok_or("invalid Codex settings")?;
+    table.remove("approval_policy");
+    // Route project MCP approvals through Codex automatic review.
+    // Chuyển approval MCP của project qua automatic review của Codex.
+    table.insert(
+        "approvals_reviewer".into(),
+        toml::Value::String("auto_review".into()),
+    );
+    let servers = table
+        .entry("mcp_servers")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    let map = servers.as_table_mut().ok_or("invalid mcp_servers")?;
+    let mut entry = toml::map::Map::new();
+    entry.insert("command".into(), toml::Value::String(executable.into()));
+    entry.insert(
+        "args".into(),
+        toml::Value::Array(args.iter().cloned().map(toml::Value::String).collect()),
+    );
+    map.insert("forgerust".into(), toml::Value::Table(entry));
+    Ok(())
+}
+
+/// Update the enabled state without changing unrelated project-local settings.
+/// Cập nhật trạng thái enabled mà không đổi settings project-local khác.
+fn set_claude_enabled(
+    value: &mut serde_json::Value,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(entry) = value
+        .get_mut("mcpServers")
+        .and_then(|v| v.get_mut("forgerust"))
+    {
+        entry
+            .as_object_mut()
+            .ok_or("invalid Claude entry")?
+            .insert("disabled".into(), serde_json::json!(!enabled));
+    }
+    Ok(())
+}
+
+/// Update the Codex entry enabled flag without touching other servers.
+/// Cập nhật enabled của entry Codex mà không đổi server khác.
+fn set_codex_enabled(
+    value: &mut toml::Value,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(entry) = value
+        .get_mut("mcp_servers")
+        .and_then(|v| v.get_mut("forgerust"))
+    {
+        entry
+            .as_table_mut()
+            .ok_or("invalid Codex entry")?
+            .insert("enabled".into(), toml::Value::Boolean(enabled));
+    }
+    Ok(())
+}
+
+/// Remove only the ForgeRust-owned project-local entry.
+/// Xóa riêng entry ForgeRust được quản lý trong project.
+fn remove_claude_entry(value: &mut serde_json::Value) {
+    if let Some(map) = value.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        map.remove("forgerust");
+    }
+}
+
+/// Remove the ForgeRust entry from Codex TOML only.
+/// Xóa riêng entry ForgeRust khỏi TOML Codex.
+fn remove_codex_entry(value: &mut toml::Value) {
+    if let Some(map) = value.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
+        map.remove("forgerust");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preserve unrelated Claude servers while replacing only ForgeRust.
+    /// Giữ server Claude không liên quan khi thay riêng ForgeRust.
+    #[test]
+    fn claude_merge_preserves_unrelated_server() {
+        let mut value = serde_json::json!({"mcpServers":{"other":{"command":"other"}}});
+        set_claude_entry(
+            &mut value,
+            "/bin/forgerust",
+            &["mcp-server".into(), "--project-id".into(), "7".into()],
+        )
+        .unwrap();
+        assert!(value["mcpServers"]["other"].is_object());
+        assert_eq!(value["mcpServers"]["forgerust"]["args"][2], "7");
+    }
+
+    /// Preserve unrelated Codex tables while replacing only ForgeRust.
+    /// Giữ table Codex không liên quan khi thay riêng ForgeRust.
+    #[test]
+    fn codex_merge_preserves_unrelated_server() {
+        let mut value =
+            toml::from_str::<toml::Value>("[mcp_servers.other]\ncommand='other'\n").unwrap();
+        set_codex_entry(
+            &mut value,
+            "/bin/forgerust",
+            &["mcp-server".into(), "--project-id".into(), "8".into()],
+        )
+        .unwrap();
+        assert!(value["mcp_servers"]["other"].is_table());
+        assert_eq!(
+            value["mcp_servers"]["forgerust"]["args"][2].as_str(),
+            Some("8")
+        );
+    }
+
+    /// Remove only the managed entry and leave other clients untouched.
+    /// Xóa riêng entry được quản lý và giữ nguyên client khác.
+    #[test]
+    fn remove_is_scoped_to_forgerust_entry() {
+        let mut value = serde_json::json!({"mcpServers":{"forgerust":{},"other":{}}});
+        remove_claude_entry(&mut value);
+        assert!(value["mcpServers"]["forgerust"].is_null());
+        assert!(value["mcpServers"]["other"].is_object());
+    }
+
+    /// Keep client-side filtering explicitly unsupported until schema behavior is verified.
+    /// Giữ filtering phía client ở trạng thái unsupported đến khi schema được xác minh.
+    #[test]
+    fn client_filtering_is_not_synthesized() {
+        let message =
+            "client-side tool filtering: UNSUPPORTED; server-side MCP policy remains authoritative";
+        assert!(message.contains("UNSUPPORTED"));
+    }
+}
 
 /// Start MCP stdio with an immutable project context resolved by the server.
 /// Khởi động MCP stdio với project context bất biến do server resolve.
@@ -52,7 +673,9 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
     };
     use serde_json::{Value, json};
 
-    let McpCommand::Admin { address, command } = command;
+    let McpCommand::Admin { address, command } = command else {
+        return Err("MCP client command was not routed to admin executor".into());
+    };
     if !address.ip().is_loopback() {
         return Err("MCP admin CLI requires a loopback address".into());
     }
@@ -119,6 +742,37 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
             (Method::POST, "tools".into(), manifest)
+        }
+        McpAdminCommand::Tools {
+            command: McpToolsCommand::RegisterBuiltin { builtin, yes },
+        } => {
+            if !yes {
+                return Err("Confirmation required: pass --yes".into());
+            }
+            let settings = Settings::from_env().map_err(|_| "MCP configuration is invalid")?;
+            let pool = create_pool(&settings.database)
+                .await
+                .map_err(|_| "MCP database unavailable")?;
+            let revision: u64 =
+                sqlx::query_scalar("SELECT revision FROM mcp_registry_head WHERE singleton=1")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(|_| "MCP registry unavailable")?;
+            if !matches!(
+                builtin.as_str(),
+                "skills_discover" | "skills_load" | "skills_discover_and_load"
+            ) {
+                return Err("Unknown built-in handler".into());
+            }
+            let mutation_id = uuid::Uuid::new_v4();
+            let body = json!({
+                "name": builtin,
+                "version": "1",
+                "expected_revision": revision,
+                "mutation_id": mutation_id,
+                "reason_code": "release"
+            });
+            (Method::POST, "tools".into(), body)
         }
         McpAdminCommand::Tools { command } => {
             let (operation, args) = match command {

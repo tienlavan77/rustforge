@@ -123,7 +123,7 @@ async fn search_is_scoped_ranked_and_bounded() -> Result<(), Box<dyn std::error:
     )
     .await?;
     assert_eq!(response.results.len(), 1);
-    assert_eq!(response.results[0].project_id, Some(project_id));
+    assert_eq!(response.results[0].project_id, None);
     assert!(
         response.results[0]
             .matched_fields

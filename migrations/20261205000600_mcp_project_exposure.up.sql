@@ -1,0 +1,2 @@
+-- Project exposure uses the existing scoped mcp_tool_policies contract.
+-- No schema change is required; this migration documents the policy contract.
