@@ -11,6 +11,7 @@ fn builtin_handler_catalog_is_reversible() {
         ToolHandler::SkillsDiscover,
         ToolHandler::SkillsLoad,
         ToolHandler::SkillsDiscoverAndLoad,
+        ToolHandler::CodeSearch,
     ] {
         assert_eq!(handler_from_key(handler_key(handler)), Some(handler));
     }

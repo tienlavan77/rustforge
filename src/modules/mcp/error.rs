@@ -16,6 +16,23 @@ pub enum McpAdminError {
     NotFound,
     RateLimit(u64),
     Unavailable,
+    UnavailableCause(&'static str),
+}
+
+impl McpAdminError {
+    /// Return the bounded internal category for local CLI diagnostics.
+    /// Trả nhóm lỗi nội bộ có giới hạn cho chẩn đoán CLI local.
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "approval_required",
+            Self::PolicyRequired => "policy_required",
+            Self::Conflict(_) => "conflict",
+            Self::NotFound => "not_found",
+            Self::RateLimit(_) => "rate_limit",
+            Self::Unavailable => "registry_unavailable",
+            Self::UnavailableCause(cause) => cause,
+        }
+    }
 }
 
 impl McpAdminError {
@@ -28,7 +45,7 @@ impl McpAdminError {
             Self::Conflict(code) => code,
             Self::NotFound => "not_found",
             Self::RateLimit(_) => "rate_limit_exceeded",
-            Self::Unavailable => "registry_unavailable",
+            Self::Unavailable | Self::UnavailableCause(_) => "registry_unavailable",
         }
     }
 }
@@ -37,15 +54,24 @@ impl From<sqlx::Error> for McpAdminError {
     /// Classify database failure without exposing SQL or connection details.
     /// Phân loại lỗi database mà không lộ SQL hoặc thông tin kết nối.
     fn from(error: sqlx::Error) -> Self {
-        let kind = match error {
-            sqlx::Error::Database(_) => "database",
-            sqlx::Error::RowNotFound => "row_missing",
-            sqlx::Error::ColumnDecode { .. } => "decode",
+        let kind = match &error {
+            sqlx::Error::Database(db) if db.is_unique_violation() => "database_unique_conflict",
+            sqlx::Error::Database(db)
+                if matches!(db.code().as_deref(), Some("42S02" | "42S22")) =>
+            {
+                "database_schema"
+            }
+            sqlx::Error::Database(_) => "database_constraint_or_storage",
+            sqlx::Error::RowNotFound => "database_row_missing",
+            sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::TypeNotFound { .. } => "database_decode",
             sqlx::Error::PoolTimedOut => "pool_timeout",
-            _ => "unavailable",
+            _ => "database_unavailable",
         };
         tracing::error!(kind, "MCP control-plane database operation failed");
-        Self::Unavailable
+        Self::UnavailableCause(kind)
     }
 }
 
@@ -58,7 +84,7 @@ impl IntoResponse for McpAdminError {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable | Self::UnavailableCause(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
         let mut response = (status, Json(json!({"error": self.code()}))).into_response();
         if let Self::RateLimit(seconds) = self {

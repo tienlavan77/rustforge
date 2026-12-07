@@ -56,6 +56,66 @@ pub struct CandidateRow {
     pub rank: Option<u32>,
 }
 
+/// Build the allowlisted relation query used by production retrieval and EXPLAIN evidence.
+/// Xây dựng truy vấn quan hệ trong allowlist dùng chung cho production và evidence EXPLAIN.
+pub fn related_query(relation: &str, include_non_resolved: bool) -> Option<String> {
+    let (table, target_symbol, source_symbol) = match relation {
+        "tests" => ("code_index_tests", "NULL", "NULL"),
+        "imports" => ("code_index_imports", "NULL", "NULL"),
+        "dependencies" => ("code_index_dependencies", "NULL", "NULL"),
+        "calls" => (
+            "code_index_calls",
+            "e.target_symbol_id",
+            "e.caller_symbol_id",
+        ),
+        "references" => ("code_index_references", "e.target_symbol_id", "NULL"),
+        _ => return None,
+    };
+    let target_file_join = if relation == "tests" {
+        "LEFT JOIN code_index_files tf ON tf.id=e.test_file_id AND tf.project_id=e.project_id"
+    } else if matches!(relation, "calls" | "references") {
+        "LEFT JOIN code_index_files tf ON tf.id=ts.file_id AND tf.project_id=e.project_id"
+    } else {
+        "LEFT JOIN code_index_files tf ON tf.id=e.target_file_id AND tf.project_id=e.project_id"
+    };
+    let status = if relation == "tests" {
+        if include_non_resolved {
+            "1=1"
+        } else {
+            "e.resolution_status='resolved' AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND e.test_sha256_snapshot=tf.sha256 AND e.source_sha256_snapshot=sf.sha256"
+        }
+    } else if include_non_resolved {
+        "1=1"
+    } else {
+        "e.resolution_status='resolved' AND NOT e.is_broken AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND (e.resolver_version IS NULL OR e.resolver_version=m.resolver_version)"
+    };
+    let snapshots = if relation == "tests" {
+        "NULL,NULL"
+    } else if matches!(relation, "calls" | "references") {
+        "e.target_path_snapshot,e.target_symbol_key_snapshot"
+    } else {
+        "e.target_path_snapshot,NULL"
+    };
+    let edge_evidence = if relation == "tests" {
+        "e.test_sha256_snapshot,e.source_sha256_snapshot"
+    } else {
+        "e.source_sha256,e.target_sha256"
+    };
+    let relation_metadata = if relation == "tests" {
+        "NULL,NULL"
+    } else {
+        "e.resolution_method,e.confidence"
+    };
+    let target_snapshot_path = if relation == "tests" {
+        "NULL"
+    } else {
+        "e.target_path_snapshot"
+    };
+    Some(format!(
+        "SELECT e.id,COALESCE(tf.path,{target_snapshot_path}),ts.symbol_key,sf.path,cs.symbol_key,e.resolution_status,e.resolution_reason,{relation_metadata},{edge_evidence},{snapshots},e.index_version,m.graph_version FROM {table} e JOIN code_index_files sf ON sf.id=e.source_file_id AND sf.project_id=e.project_id LEFT JOIN code_index_symbols cs ON cs.id={source_symbol} AND cs.project_id=e.project_id LEFT JOIN code_index_symbols ts ON ts.id={target_symbol} AND ts.project_id=e.project_id {target_file_join} LEFT JOIN code_index_metadata m ON m.project_id=e.project_id WHERE e.project_id=? AND sf.path=? AND {status} ORDER BY e.id LIMIT ?"
+    ))
+}
+
 /// Load candidate evidence for one edge while enforcing project and edge scope.
 /// Đọc evidence candidate của một edge với ràng buộc project và edge.
 pub async fn fetch_edge_candidates(
@@ -111,72 +171,9 @@ pub async fn fetch_related(
         .map(|r| vec![r])
         .unwrap_or_else(|| vec!["imports", "dependencies", "calls", "references"]);
     for rel in relations {
-        let (table, _target, target_symbol, source_symbol) = match rel {
-            "tests" => ("code_index_tests", "e.test_file_id", "NULL", "NULL"),
-            "imports" => ("code_index_imports", "e.target_file_id", "NULL", "NULL"),
-            "dependencies" => (
-                "code_index_dependencies",
-                "e.target_file_id",
-                "NULL",
-                "NULL",
-            ),
-            "calls" => (
-                "code_index_calls",
-                "ts.file_id",
-                "e.target_symbol_id",
-                "e.caller_symbol_id",
-            ),
-            "references" => (
-                "code_index_references",
-                "ts.file_id",
-                "e.target_symbol_id",
-                "NULL",
-            ),
-            _ => continue,
+        let Some(q) = related_query(rel, include_non_resolved) else {
+            continue;
         };
-        let target_file_join = if rel == "tests" {
-            "LEFT JOIN code_index_files tf ON tf.id=e.test_file_id AND tf.project_id=e.project_id"
-        } else if matches!(rel, "calls" | "references") {
-            "LEFT JOIN code_index_files tf ON tf.id=ts.file_id AND tf.project_id=e.project_id"
-        } else {
-            "LEFT JOIN code_index_files tf ON tf.id=e.target_file_id AND tf.project_id=e.project_id"
-        };
-        let status = if rel == "tests" {
-            if include_non_resolved {
-                "1=1"
-            } else {
-                "e.resolution_status='resolved' AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND e.test_sha256_snapshot=tf.sha256 AND e.source_sha256_snapshot=sf.sha256"
-            }
-        } else if include_non_resolved {
-            "1=1"
-        } else {
-            "e.resolution_status='resolved' AND NOT e.is_broken AND m.status='ready' AND m.graph_index_version=m.index_version AND e.index_version=m.index_version AND (e.resolver_version IS NULL OR e.resolver_version=m.resolver_version)"
-        };
-        let snapshots = if rel == "tests" {
-            "NULL,NULL"
-        } else if matches!(rel, "calls" | "references") {
-            "e.target_path_snapshot,e.target_symbol_key_snapshot"
-        } else {
-            "e.target_path_snapshot,NULL"
-        };
-        let edge_evidence = if rel == "tests" {
-            "e.test_sha256_snapshot,e.source_sha256_snapshot"
-        } else {
-            "e.source_sha256,e.target_sha256"
-        };
-        let relation_metadata = if rel == "tests" {
-            "NULL,NULL"
-        } else {
-            "e.resolution_method,e.confidence"
-        };
-        let target_snapshot_path = if rel == "tests" {
-            "NULL"
-        } else {
-            "e.target_path_snapshot"
-        };
-        let q = format!(
-            "SELECT e.id,COALESCE(tf.path,{target_snapshot_path}),ts.symbol_key,sf.path,cs.symbol_key,e.resolution_status,e.resolution_reason,{relation_metadata},{edge_evidence},{snapshots},e.index_version,m.graph_version FROM {table} e JOIN code_index_files sf ON sf.id=e.source_file_id AND sf.project_id=e.project_id LEFT JOIN code_index_symbols cs ON cs.id={source_symbol} AND cs.project_id=e.project_id LEFT JOIN code_index_symbols ts ON ts.id={target_symbol} AND ts.project_id=e.project_id {target_file_join} LEFT JOIN code_index_metadata m ON m.project_id=e.project_id WHERE e.project_id=? AND sf.path=? AND {status} ORDER BY e.id LIMIT ?"
-        );
         let rows: Vec<(
             u64,
             Option<String>,

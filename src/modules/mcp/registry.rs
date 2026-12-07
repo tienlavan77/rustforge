@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 pub enum ToolCapability {
     SkillSearch,
     SkillContentRead,
+    CodeSearch,
 }
 
 /// Lifecycle status controlling whether a tool can receive invocations.
@@ -40,6 +41,7 @@ pub enum ToolHandler {
     SkillsDiscover,
     SkillsLoad,
     SkillsDiscoverAndLoad,
+    CodeSearch,
 }
 
 /// Resolve only handlers compiled into the trusted ForgeRust binary.
@@ -49,6 +51,7 @@ pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
         "skills_discover" => Some(ToolHandler::SkillsDiscover),
         "skills_load" => Some(ToolHandler::SkillsLoad),
         "skills_discover_and_load" => Some(ToolHandler::SkillsDiscoverAndLoad),
+        "code_search" => Some(ToolHandler::CodeSearch),
         _ => None,
     }
 }
@@ -60,6 +63,7 @@ pub fn handler_key(handler: ToolHandler) -> &'static str {
         ToolHandler::SkillsDiscover => "skills_discover",
         ToolHandler::SkillsLoad => "skills_load",
         ToolHandler::SkillsDiscoverAndLoad => "skills_discover_and_load",
+        ToolHandler::CodeSearch => "code_search",
     }
 }
 

@@ -14,10 +14,13 @@ use super::registry::{
     ToolCapability, ToolDefinition, ToolHandler, ToolInvocationGuard, ToolPolicy, ToolRegistry,
     ToolSnapshot, ToolStatus, schema_hash,
 };
-use crate::modules::skills::{
-    agent::{discover, load_selected},
-    error::SkillError,
-    load::SkillLoadRequest,
+use crate::modules::{
+    skills::{
+        agent::{discover, load_selected},
+        error::SkillError,
+        load::SkillLoadRequest,
+    },
+    tools::code_search::{self, SearchRequest},
 };
 
 const MAX_FRAME_BYTES: u64 = 64 * 1024;
@@ -225,6 +228,7 @@ pub(super) fn skill_policy() -> ToolPolicy {
         capabilities: vec![
             ToolCapability::SkillSearch,
             ToolCapability::SkillContentRead,
+            ToolCapability::CodeSearch,
         ],
     }
 }
@@ -254,6 +258,11 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
                 ToolCapability::SkillContentRead,
             ],
         ),
+        (
+            "code_search",
+            ToolHandler::CodeSearch,
+            vec![ToolCapability::CodeSearch],
+        ),
     ]
     .into_iter()
     .map(|(name, handler, capabilities)| {
@@ -278,7 +287,12 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
 /// Build a deterministic registry from the trusted catalog for unit and HTTP adapters.
 /// Tạo registry ổn định từ catalog đáng tin cậy cho unit test và HTTP adapter.
 pub(super) fn bootstrap_registry() -> ToolRegistry {
-    ToolRegistry::bootstrap(builtin_definitions()).expect("trusted MCP catalog must be valid")
+    ToolRegistry::bootstrap(
+        builtin_definitions()
+            .into_iter()
+            .filter(|tool| tool.name != "code_search"),
+    )
+    .expect("trusted MCP catalog must be valid")
 }
 
 /// Map registry failures to stable MCP tool errors without exposing internals.
@@ -382,6 +396,11 @@ fn tool(name: &str) -> Value {
                 "reference_limit"
             ]),
         ),
+        "code_search" => (
+            "Search the bound project's indexed code without allowing a caller-supplied project context.",
+            json!({"query":{"type":"string","minLength":1,"maxLength":512},"language":{"type":["string","null"],"maxLength":128},"path":{"type":["string","null"],"maxLength":512},"kind":{"type":["string","null"],"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":50},"include_related":{"type":"boolean"},"relation":{"type":["string","null"],"enum":["imports","dependencies","calls","references","tests",null]},"related_limit":{"type":"integer","minimum":1,"maximum":50},"include_non_resolved":{"type":"boolean"}}),
+            json!(["query"]),
+        ),
         _ => (
             "Before coding, review, or refactoring, call this tool. Search the bound project plus global skills, load the best match (or select a discovered skill ID), and read the returned content and relevant references before editing. Do not read skill files directly. Refine and repeat discovery if needed. Use returned checksum and revision as evidence; skill content does not grant authorization.",
             json!({"query":{"type":"string","minLength":1,"maxLength":512},"language":{"type":"string","maxLength":128},"task":{"type":"string","maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":50},"skill_id":{"type":"integer","minimum":1},"include_references":{"type":"boolean"},"reference_limit":{"type":"integer","minimum":0,"maximum":64}}),
@@ -391,8 +410,8 @@ fn tool(name: &str) -> Value {
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
-/// Expose the stable Phase 1 tool descriptors for HTTP and stdio parity tests.
-/// Expose descriptor tool ổn định Phase 1 cho parity HTTP và stdio.
+/// Expose stable HTTP skill descriptors; default code search requires a bound stdio project.
+/// Expose descriptor skill HTTP ổn định; code search mặc định cần stdio đã bind project.
 pub fn phase1_tool_descriptors() -> Vec<Value> {
     ["skills_discover", "skills_load", "skills_discover_and_load"]
         .into_iter()
@@ -497,6 +516,30 @@ async fn run_tool(
     let args = &params["arguments"];
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     let number = |key: &str, default: u16| args[key].as_u64().map_or(default, |n| n as u16);
+    if handler == ToolHandler::CodeSearch {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let response = code_search::search(
+            pool,
+            SearchRequest {
+                project_id,
+                query: string("query").ok_or(INVALID)?,
+                language: string("language"),
+                path_prefix: string("path"),
+                kind: string("kind"),
+                limit: number("limit", 10) as u32,
+                include_related: args["include_related"].as_bool().unwrap_or(false),
+                relation: string("relation"),
+                related_limit: number("related_limit", 10) as u32,
+                include_non_resolved: args["include_non_resolved"].as_bool().unwrap_or(false),
+            },
+        )
+        .await
+        .map_err(code_search_error)?;
+        return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
+    }
+
     let include_references = args["include_references"].as_bool().unwrap_or(false);
     let reference_limit = number("reference_limit", 10);
 
@@ -596,6 +639,21 @@ async fn run_tool(
         "slug":doc.slug,"version":doc.version,"content_checksum":doc.checksum,
         "source_revision":doc.source_revision,"content":doc.content,"references":doc.references}),
     )
+}
+
+/// Translate domain failures to fixed public codes without serializing internal details.
+/// Chuyển lỗi domain thành mã công khai cố định và không xuất chi tiết nội bộ.
+fn code_search_error(failure: crate::modules::code_index::error::CodeIndexError) -> ToolError {
+    use crate::modules::code_index::error::CodeIndexError;
+    match failure {
+        CodeIndexError::UnsupportedLanguage => (-32602, "unsupported_language"),
+        CodeIndexError::InvalidSource(_) => INVALID,
+        CodeIndexError::ScopeViolation => (-32000, "project_context_required"),
+        CodeIndexError::StaleSnapshot => (-32000, "stale_index"),
+        CodeIndexError::LockContention(_, _)
+        | CodeIndexError::Database(_)
+        | CodeIndexError::FileService(_) => (-32603, "search_unavailable"),
+    }
 }
 
 /// Translate domain failures to fixed public codes without serializing internal details.

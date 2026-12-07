@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{
     audit,
     error::McpAdminError,
+    integrity,
     policy::Rule,
     registry::{ToolDefinition, ToolStatus, handler_from_key, handler_key, schema_hash},
     server::builtin_definitions,
@@ -16,7 +17,7 @@ use super::{
 
 const PREVIEW: &str = "skills_discover_preview";
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operation {
     Register,
@@ -70,6 +71,17 @@ pub(super) enum Reason {
 }
 
 impl Reason {
+    /// Parse one bounded reason accepted by both local and HTTP lifecycle adapters.
+    /// Phân tích một reason giới hạn được cả adapter lifecycle local và HTTP chấp nhận.
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "maintenance" => Some(Self::Maintenance),
+            "release" => Some(Self::Release),
+            "validation" => Some(Self::Validation),
+            _ => None,
+        }
+    }
+
     /// Return a bounded reason without accepting arbitrary diagnostic text.
     /// Trả lý do có giới hạn, không nhận nội dung chẩn đoán tùy ý.
     fn code(&self) -> &'static str {
@@ -187,10 +199,15 @@ pub(super) async fn initialize(
                 continue;
             }
             let id = insert(&mut tx, &item, "enabled").await?;
-            for scope in ["global", "project"] {
+            let scopes = if item.name == "code_search" {
+                vec![("project", "admin")]
+            } else {
+                vec![("global", "authenticated"), ("project", "admin")]
+            };
+            for (scope, role) in scopes {
                 for cap in &item.capabilities {
                     sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect) VALUES (?,?,?,?, 'allow')")
-                        .bind(id).bind(scope).bind(if scope == "global" { "authenticated" } else { "admin" })
+                        .bind(id).bind(scope).bind(role)
                         .bind(format!("{cap:?}")).execute(&mut *tx).await?;
                 }
             }
@@ -268,30 +285,58 @@ async fn rules(conn: &mut MySqlConnection) -> Result<Vec<Rule>, McpAdminError> {
     Ok(rows)
 }
 
-/// Return enabled tool names visible to a bound stdio project context.
-/// Trả tên tool enabled nhìn thấy trong context stdio project đã bind.
+/// Evaluate every required capability with wildcard grants and deny precedence for stdio.
+/// Kiểm tra mọi capability cần thiết với grant wildcard và ưu tiên deny cho stdio.
 pub(super) async fn stdio_visible_names(
     pool: &MySqlPool,
     project_id: Option<u64>,
 ) -> Result<std::collections::BTreeSet<String>, McpAdminError> {
-    let mut names = std::collections::BTreeSet::new();
-    let global: Vec<String> = sqlx::query_scalar("SELECT DISTINCT t.name FROM mcp_tool_policies p JOIN mcp_tools t ON t.id=p.tool_id WHERE p.scope='global' AND p.project_id IS NULL AND p.principal_role='authenticated' AND p.effect='allow' AND p.status='active' AND t.status='enabled'")
-        .fetch_all(pool).await?;
-    names.extend(global);
-    if let Some(project_id) = project_id {
-        let project: Vec<String> = sqlx::query_scalar("SELECT DISTINCT t.name FROM mcp_tool_policies p JOIN mcp_tools t ON t.id=p.tool_id WHERE p.scope='project' AND p.project_id=? AND p.principal_role='admin' AND p.effect='allow' AND p.status='active' AND t.status='enabled'")
-            .bind(project_id).fetch_all(pool).await?;
-        names.extend(project);
+    let mut tx = pool.begin().await?;
+    let definitions = load(&mut tx).await?;
+    let rules = rules(&mut tx).await?;
+    tx.commit().await?;
+    Ok(super::policy::allowed(
+        definitions.iter().filter(|definition| {
+            definition.status == ToolStatus::Enabled
+                && (project_id.is_some() || definition.name != "code_search")
+        }),
+        &rules,
+        project_id,
+    ))
+}
+
+/// Ensure the default project CodeSearch allow exists unless an explicit wildcard deny is active.
+/// Bảo đảm allow CodeSearch project mặc định tồn tại nếu không có deny wildcard tường minh.
+async fn ensure_code_search_project_policy(
+    conn: &mut MySqlConnection,
+    tool_id: u64,
+) -> Result<(), McpAdminError> {
+    let denied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability='CodeSearch' AND effect='deny' AND status='active')")
+        .bind(tool_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if denied {
+        return Ok(());
     }
-    Ok(names)
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability='CodeSearch' AND effect='allow' AND status='active')")
+        .bind(tool_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect,status) VALUES (?,'project','admin','CodeSearch','allow','active')")
+            .bind(tool_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Validate rows against immutable compiled manifest evidence before loading them.
 /// Kiểm tra các dòng bằng manifest biên dịch bất biến trước khi nạp.
 async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdminError> {
-    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 5")
+    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 6")
         .fetch_all(&mut *conn).await?;
-    if rows.len() > 4 {
+    if rows.len() > 5 {
         return Err(McpAdminError::Unavailable);
     }
     let mut definitions = Vec::new();
@@ -315,9 +360,11 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                 ("skills_discover", "skills_discover")
                     | ("skills_load", "skills_load")
                     | ("skills_discover_and_load", "skills_discover_and_load")
+                    | ("code_search", "code_search")
                     | ("SkillsDiscover", "skills_discover")
                     | ("SkillsLoad", "skills_load")
                     | ("SkillsDiscoverAndLoad", "skills_discover_and_load")
+                    | ("CodeSearch", "code_search")
             )
             || caps != expected
         {
@@ -337,8 +384,8 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
     Ok(definitions)
 }
 
-/// Commit the manifest change, revision, receipt and audit entry in one transaction.
-/// Commit thay đổi manifest, revision, biên nhận và audit trong cùng transaction.
+/// Verify durable evidence and commit manifest, revision, receipt and audit atomically.
+/// Kiểm tra bằng chứng bền vững rồi commit manifest, revision, receipt và audit nguyên tử.
 pub(super) async fn mutate(
     pool: &MySqlPool,
     actor: u64,
@@ -356,8 +403,11 @@ pub(super) async fn mutate(
     let mut tx = pool.begin().await?;
     let current: u64 =
         sqlx::query_scalar("SELECT revision FROM mcp_registry_head WHERE singleton=1 FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(McpAdminError::UnavailableCause("registry_head_missing"))?;
+    validate_head(&mut tx, current).await?;
+    integrity::verify_on(&mut tx).await?;
     if let Some((previous, receipt)) =
         sqlx::query_as::<_, (Option<String>, Option<sqlx::types::Json<Receipt>>)>(
             "SELECT payload_hash,receipt FROM mcp_registry_revisions WHERE mutation_id=?",
@@ -399,7 +449,7 @@ pub(super) async fn mutate(
         (Operation::Drain, Some("enabled")) => Ok("draining"),
         (Operation::Disable, Some("draining")) => Ok("disabled"),
         (Operation::Remove, Some("disabled")) => Ok("removed"),
-        (Operation::Register, None) if name == PREVIEW => Ok("draft"),
+        (Operation::Register, None) if manifest(name).is_some() => Ok("draft"),
         (Operation::Publish, Some("draft")) => Ok("published"),
         (Operation::Enable, Some("published" | "disabled")) if name == PREVIEW => {
             // This compiled alias only searches skills and inherits the established scope split.
@@ -414,7 +464,10 @@ pub(super) async fn mutate(
                 Err(McpAdminError::PolicyRequired)
             }
         }
-        (Operation::Enable, Some("published" | "disabled")) => Err(McpAdminError::PolicyRequired),
+        (Operation::Enable, Some("published" | "disabled")) => Ok("enabled"),
+        // An enabled legacy CodeSearch row may still be missing its default policy.
+        // Bản ghi CodeSearch legacy đã enabled vẫn có thể thiếu policy mặc định.
+        (Operation::Enable, Some("enabled")) if name == "code_search" => Ok("enabled"),
         _ => Err(McpAdminError::Conflict("invalid_transition")),
     };
     let resource = format!("{name}:{version}");
@@ -439,11 +492,31 @@ pub(super) async fn mutate(
     };
     if old.is_none() {
         let tool_id = insert(&mut tx, &item, next).await?;
-        for (scope, role) in [("global", "authenticated"), ("project", "admin")] {
-            sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect) VALUES (?,?,?,'SkillSearch','allow')")
-                .bind(tool_id).bind(scope).bind(role).execute(&mut *tx).await?;
+        if name == "code_search" {
+            ensure_code_search_project_policy(&mut tx, tool_id).await?;
+        } else {
+            for (scope, role) in [("global", "authenticated"), ("project", "admin")] {
+                for capability in &item.capabilities {
+                    sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect) VALUES (?,?,?,?, 'allow')")
+                        .bind(tool_id)
+                        .bind(scope)
+                        .bind(role)
+                        .bind(format!("{capability:?}"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
         }
     } else {
+        if operation == Operation::Enable && name == "code_search" {
+            let tool_id: u64 =
+                sqlx::query_scalar("SELECT id FROM mcp_tools WHERE name=? AND version=?")
+                    .bind(name)
+                    .bind(version)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            ensure_code_search_project_policy(&mut tx, tool_id).await?;
+        }
         sqlx::query("UPDATE mcp_tools SET status=?, removed_at=IF(?='removed',UTC_TIMESTAMP(6),NULL) WHERE name=? AND version=?")
             .bind(next).bind(next)
             .bind(name)
@@ -490,44 +563,26 @@ pub(super) async fn mutate(
     Ok(receipt)
 }
 
-/// Apply one local operator lifecycle mutation without HTTP transport.
-/// Áp dụng mutation lifecycle của operator local mà không qua HTTP.
+/// Apply a local mutation with a DB-backed Admin and the caller's exact revision, UUID and reason.
+/// Áp dụng mutation local bằng Admin từ DB và đúng revision, UUID, reason của người gọi.
 pub(crate) async fn local_mutate(
     pool: &MySqlPool,
     name: &str,
     version: &str,
     action: &str,
+    expected_revision: u64,
+    mutation_id: Uuid,
+    reason_code: &str,
 ) -> Result<Receipt, McpAdminError> {
     let actor: u64 = sqlx::query_scalar(
         "SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id=u.id JOIN roles r ON r.id=ur.role_id WHERE u.is_active=1 AND r.role_key='admin' ORDER BY u.id LIMIT 1",
     )
     .fetch_optional(pool)
     .await?
-    .ok_or(McpAdminError::Unavailable)?;
+    .ok_or(McpAdminError::UnavailableCause("actor_missing"))?;
     let operation = Operation::parse(action).ok_or(McpAdminError::NotFound)?;
-    let current_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM mcp_tools WHERE name=? AND version=?")
-            .bind(name)
-            .bind(version)
-            .fetch_optional(pool)
-            .await?;
-    let expected_revision: u64 =
-        sqlx::query_scalar("SELECT revision FROM mcp_registry_head WHERE singleton=1")
-            .fetch_one(pool)
-            .await?;
-    if matches!(
-        (action, current_status.as_deref()),
-        ("publish", Some("published" | "enabled")) | ("enable", Some("enabled"))
-    ) {
-        return Ok(Receipt {
-            revision: expected_revision,
-            mutation_id: Uuid::new_v4(),
-            operation: OperationReceipt(action.to_owned()),
-            name: name.to_owned(),
-            version: version.to_owned(),
-            status: current_status.unwrap_or_default(),
-        });
-    }
+    let reason_code =
+        Reason::parse(reason_code).ok_or(McpAdminError::Conflict("invalid_reason_code"))?;
     mutate(
         pool,
         actor,
@@ -537,15 +592,15 @@ pub(crate) async fn local_mutate(
         operation,
         Mutation {
             expected_revision,
-            mutation_id: Uuid::new_v4(),
-            reason_code: Reason::Release,
+            mutation_id,
+            reason_code,
         },
     )
     .await
 }
 
-/// Register a trusted builtin idempotently for the local CLI operator.
-/// Đăng ký builtin tin cậy theo cách idempotent cho operator CLI local.
+/// Register a trusted builtin idempotently while retaining Admin and audit checks on replay.
+/// Đăng ký builtin idempotent và vẫn kiểm tra Admin, audit khi gọi lặp lại.
 pub(crate) async fn local_register_builtin(
     pool: &MySqlPool,
     name: &str,
@@ -553,6 +608,13 @@ pub(crate) async fn local_register_builtin(
     let item = manifest(name)
         .filter(|item| item.version == "1")
         .ok_or(McpAdminError::NotFound)?;
+    let actor: u64 = sqlx::query_scalar(
+        "SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id=u.id JOIN roles r ON r.id=ur.role_id WHERE u.is_active=1 AND r.role_key='admin' ORDER BY u.id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    .ok_or(McpAdminError::UnavailableCause("actor_missing"))?;
+    integrity::verify(pool).await?;
     let existing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT version,handler_key,status FROM mcp_tools WHERE name=? AND version=?",
     )
@@ -568,13 +630,11 @@ pub(crate) async fn local_register_builtin(
             json!({"name":name,"version":version,"handler":key,"status":status,"idempotent":true,"transport":"local"}),
         );
     }
-    let actor: u64 = sqlx::query_scalar(
-        "SELECT u.id FROM users u JOIN user_roles ur ON ur.user_id=u.id JOIN roles r ON r.id=ur.role_id WHERE u.is_active=1 AND r.role_key='admin' ORDER BY u.id LIMIT 1",
-    ).fetch_optional(pool).await?.ok_or(McpAdminError::Unavailable)?;
     let revision: u64 =
         sqlx::query_scalar("SELECT revision FROM mcp_registry_head WHERE singleton=1")
-            .fetch_one(pool)
-            .await?;
+            .fetch_optional(pool)
+            .await?
+            .ok_or(McpAdminError::UnavailableCause("registry_head_missing"))?;
     let receipt = mutate(
         pool,
         actor,

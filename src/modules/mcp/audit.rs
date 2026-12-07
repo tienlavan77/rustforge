@@ -34,11 +34,12 @@ pub(super) async fn append(
     registry_revision: u64,
     correlation_id: &str,
 ) -> Result<(), McpAdminError> {
-    let previous: Option<String> = sqlx::query_scalar(
+    let previous: Option<Option<String>> = sqlx::query_scalar(
         "SELECT event_digest FROM mcp_audit_events ORDER BY event_id DESC LIMIT 1",
     )
     .fetch_optional(&mut *conn)
     .await?;
+    let previous = previous.flatten();
     let event_digest = integrity::digest(
         previous.as_deref(),
         mutation_id,

@@ -4,7 +4,6 @@
 #[path = "support/mcp_http.rs"]
 mod support;
 
-use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -13,8 +12,8 @@ use std::{
 };
 use support::{Fixture, test_tmp_root};
 
-/// Prove project exposure is enforced by stdio list/call and survives child EOF.
-/// Chứng minh stdio list/call enforce exposure project và child thoát khi EOF.
+/// Prove explicit skill exposure remains isolated after removing fixture wildcard defaults.
+/// Chứng minh exposure skill tường minh vẫn cách ly sau khi bỏ wildcard mặc định trong fixture.
 #[tokio::test]
 async fn stdio_project_exposure_isolated_between_a_and_b() {
     let mut fixture = Fixture::isolated().await;
@@ -42,8 +41,12 @@ async fn stdio_project_exposure_isolated_between_a_and_b() {
             .await
             .unwrap();
     }
-    sqlx::query("DELETE FROM mcp_tool_policies WHERE scope='global' AND project_id IS NULL AND capability='SkillSearch'")
-        .execute(&fixture.state.db).await.unwrap();
+    sqlx::query(
+        "DELETE FROM mcp_tool_policies WHERE project_id IS NULL AND capability='SkillSearch'",
+    )
+    .execute(&fixture.state.db)
+    .await
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_forgerust"))
         .args([
             "mcp",
@@ -115,6 +118,14 @@ async fn stdio_project_exposure_isolated_between_a_and_b() {
     );
     assert!(a_call[1]["result"].is_object());
     assert_eq!(b_call[1]["error"]["message"], "tool_not_allowed");
+    for project in [a, b] {
+        fixture
+            .state
+            .files
+            .remove_project_root(project)
+            .await
+            .unwrap();
+    }
     fixture.cleanup().await;
 }
 

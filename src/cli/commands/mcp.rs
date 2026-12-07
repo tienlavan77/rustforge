@@ -9,7 +9,33 @@ use crate::{
     config::Settings,
     infrastructure::database::pool::create_pool,
     modules::mcp::server::run_stdio,
+    shared::error::AppError,
 };
+
+/// Map local lifecycle errors to AppError with safe retry guidance, preserving HTTP error codes.
+/// Ánh xạ lỗi lifecycle local sang AppError kèm hướng dẫn retry an toàn, giữ nguyên mã lỗi HTTP.
+fn map_local_mcp_error(error: crate::modules::mcp::error::McpAdminError) -> AppError {
+    use crate::modules::mcp::error::McpAdminError;
+    let category = error.category().to_owned();
+    match error {
+        McpAdminError::NotFound => AppError::NotFound,
+        McpAdminError::Conflict("mutation_id_conflict") => AppError::Conflict(
+            "mutation_id_conflict: mutation_id was already used for a different operation or revision; pass a new UUID for each lifecycle step, or retry with the exact same arguments".into(),
+        ),
+        McpAdminError::Conflict("registry_revision_conflict") => AppError::Conflict(
+            "registry_revision_conflict: refresh mcp tools list and use the current revision before retrying".into(),
+        ),
+        McpAdminError::Conflict(code) => AppError::Conflict(code.to_owned()),
+        McpAdminError::ApprovalRequired | McpAdminError::PolicyRequired => AppError::Forbidden,
+        McpAdminError::RateLimit(_) => AppError::Conflict("rate_limit_exceeded".into()),
+        McpAdminError::Unavailable | McpAdminError::UnavailableCause(_) => {
+            AppError::InternalServerError(format!(
+                "MCP CLI lifecycle operation failed: {}",
+                category
+            ))
+        }
+    }
+}
 
 /// Dispatch project-local client settings or authenticated MCP admin commands.
 /// Phân phối settings client project-local hoặc lệnh MCP admin đã xác thực.
@@ -21,8 +47,12 @@ pub async fn execute_command(command: McpCommand) -> Result<(), Box<dyn std::err
         } => {
             match command {
                 crate::cli::command::McpHandlersCommand::List { json } => {
-                    let handlers =
-                        vec!["skills_discover", "skills_load", "skills_discover_and_load"];
+                    let handlers = vec![
+                        "skills_discover",
+                        "skills_load",
+                        "skills_discover_and_load",
+                        "code_search",
+                    ];
                     if json {
                         println!(
                             "{}",
@@ -43,8 +73,8 @@ pub async fn execute_command(command: McpCommand) -> Result<(), Box<dyn std::err
     }
 }
 
-/// Execute registry tool mutations through a local database transaction, without HTTP.
-/// Thực thi mutation registry qua transaction database local, không qua HTTP.
+/// Preserve mutation IDs/reasons locally and list tool rows with a consistent registry revision.
+/// Giữ mutation ID/reason ở local và liệt kê tool cùng revision registry nhất quán.
 async fn local_tools_execute(
     command: crate::cli::command::McpToolsCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -57,8 +87,9 @@ async fn local_tools_execute(
             if !yes {
                 return Err("Confirmation required: pass --yes".into());
             }
-            let result =
-                crate::modules::mcp::persistence::local_register_builtin(&pool, &builtin).await?;
+            let result = crate::modules::mcp::persistence::local_register_builtin(&pool, &builtin)
+                .await
+                .map_err(map_local_mcp_error)?;
             println!("{}", result);
         }
         McpToolsCommand::Publish(args) => {
@@ -67,8 +98,12 @@ async fn local_tools_execute(
                 &args.name,
                 &args.version,
                 "publish",
+                args.mutation.expected_revision,
+                args.mutation.mutation_id,
+                &args.mutation.reason_code,
             )
-            .await?;
+            .await
+            .map_err(map_local_mcp_error)?;
             println!("{}", serde_json::to_value(result)?);
         }
         McpToolsCommand::Enable(args) => {
@@ -77,8 +112,12 @@ async fn local_tools_execute(
                 &args.name,
                 &args.version,
                 "enable",
+                args.mutation.expected_revision,
+                args.mutation.mutation_id,
+                &args.mutation.reason_code,
             )
-            .await?;
+            .await
+            .map_err(map_local_mcp_error)?;
             println!("{}", serde_json::to_value(result)?);
         }
         McpToolsCommand::Disable(args) => {
@@ -87,20 +126,47 @@ async fn local_tools_execute(
                 &args.name,
                 &args.version,
                 "disable",
+                args.mutation.expected_revision,
+                args.mutation.mutation_id,
+                &args.mutation.reason_code,
             )
-            .await?;
+            .await
+            .map_err(map_local_mcp_error)?;
             println!("{}", serde_json::to_value(result)?);
         }
         McpToolsCommand::List { json } => {
+            use crate::modules::mcp::error::McpAdminError;
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(McpAdminError::from)
+                .map_err(map_local_mcp_error)?;
+            let revision: u64 = sqlx::query_scalar(
+                "SELECT revision FROM mcp_registry_head WHERE singleton=1 LOCK IN SHARE MODE",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(McpAdminError::from)
+            .map_err(map_local_mcp_error)?
+            .ok_or_else(|| {
+                map_local_mcp_error(McpAdminError::UnavailableCause("registry_head_missing"))
+            })?;
             let rows: Vec<(String, String, String, String)> = sqlx::query_as(
                 "SELECT name,version,handler_key,status FROM mcp_tools ORDER BY name,version",
             )
-            .fetch_all(&pool)
-            .await?;
-            let value = serde_json::json!({"transport":"local","tools":rows.iter().map(|(name,version,handler,status)| serde_json::json!({"name":name,"version":version,"handler":handler,"status":status})).collect::<Vec<_>>()});
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(McpAdminError::from)
+            .map_err(map_local_mcp_error)?;
+            tx.commit()
+                .await
+                .map_err(McpAdminError::from)
+                .map_err(map_local_mcp_error)?;
+            let value = serde_json::json!({"transport":"local","revision":revision,"tools":rows.iter().map(|(name,version,handler,status)| serde_json::json!({"name":name,"version":version,"handler":handler,"status":status})).collect::<Vec<_>>()});
             if json {
                 println!("{value}");
             } else {
+                println!("registry revision={revision}");
                 for (name, version, handler, status) in rows {
                     println!("{name}@{version} {handler} {status}");
                 }
@@ -760,7 +826,7 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
                     .map_err(|_| "MCP registry unavailable")?;
             if !matches!(
                 builtin.as_str(),
-                "skills_discover" | "skills_load" | "skills_discover_and_load"
+                "skills_discover" | "skills_load" | "skills_discover_and_load" | "code_search"
             ) {
                 return Err("Unknown built-in handler".into());
             }

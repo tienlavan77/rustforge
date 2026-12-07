@@ -58,29 +58,30 @@ pub(super) async fn verify_on(conn: &mut MySqlConnection) -> Result<u64, McpAdmi
     if total > 0 && legacy == total {
         return Ok(total);
     }
-    let incomplete: u64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS UNSIGNED) FROM mcp_audit_events WHERE event_digest IS NULL OR (event_id > 1 AND previous_digest IS NULL)",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if incomplete > 0 {
-        return Err(McpAdminError::Unavailable);
-    }
     let mut rows = sqlx::query_as::<_, Row>(
         "SELECT event_id,mutation_id,action,outcome,CAST(COALESCE(registry_revision,0) AS UNSIGNED),previous_digest,event_digest FROM mcp_audit_events ORDER BY event_id ASC"
     ).fetch(conn);
     let mut previous = None;
+    let mut seen_chained = false;
     let mut count = 0;
     while let Some((event_id, mutation, action, outcome, revision, row_previous, row_digest)) =
         rows.try_next().await?
     {
-        if event_id == 0 || row_previous != previous {
+        if event_id == 0 {
+            return Err(McpAdminError::Unavailable);
+        }
+        if !seen_chained && row_previous.is_none() && row_digest.is_none() {
+            count += 1;
+            continue;
+        }
+        if row_previous != previous {
             return Err(McpAdminError::Unavailable);
         }
         let actual = digest(previous.as_deref(), &mutation, &action, &outcome, revision);
         if row_digest.as_deref() != Some(actual.as_str()) {
             return Err(McpAdminError::Unavailable);
         }
+        seen_chained = true;
         previous = row_digest;
         count += 1;
     }

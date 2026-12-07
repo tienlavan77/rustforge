@@ -8,8 +8,8 @@ use axum::http::StatusCode;
 use serde_json::json;
 use support::{Fixture, Http};
 
-/// Verify the supported initialize, notification, list, discover, load and close flow.
-/// Kiểm tra luồng initialize, notification, list, discover, load và close được hỗ trợ.
+/// Verify HTTP exposes only the supported skill tools; code search remains stdio/project scoped.
+/// Kiểm tra HTTP chỉ expose skill tools; code search vẫn giới hạn stdio/project.
 #[tokio::test]
 async fn protocol_method_parity_with_stdio() {
     let mut fixture = Fixture::new().await;
@@ -38,6 +38,7 @@ async fn protocol_method_parity_with_stdio() {
         names,
         ["skills_discover", "skills_load", "skills_discover_and_load"]
     );
+    assert!(!names.contains(&"code_search"));
     let discover = http
         .tool(
             &token,

@@ -316,7 +316,12 @@ pub struct McpTransitionArgs {
 pub struct McpMutationArgs {
     #[arg(long)]
     pub expected_revision: u64,
-    #[arg(long)]
+    /// Use a fresh UUID for each lifecycle step; reuse only for an exact retry.
+    /// Dùng UUID mới cho mỗi bước lifecycle; chỉ dùng lại khi retry đúng tham số.
+    #[arg(
+        long,
+        help = "Fresh UUID for each lifecycle step; reuse only for an exact retry / UUID mới cho mỗi bước; chỉ dùng lại khi retry đúng nguyên lệnh"
+    )]
     pub mutation_id: uuid::Uuid,
     #[arg(long, default_value = "maintenance", value_parser = ["maintenance", "release", "validation"])]
     pub reason_code: String,

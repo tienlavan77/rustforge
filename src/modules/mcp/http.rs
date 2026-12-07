@@ -355,13 +355,18 @@ impl HttpMcpState {
 }
 
 impl Control {
-    /// Apply durable capability grants to the enabled tool descriptors for this scope.
-    /// Áp dụng quyền bền vững cho descriptor tool đang bật trong phạm vi này.
+    /// Apply durable grants while excluding stdio-only code search on every HTTP scope.
+    /// Áp dụng quyền bền vững và loại code search chỉ dành cho stdio khỏi mọi scope HTTP.
     fn visible(
         &self,
         project: Option<u64>,
     ) -> std::collections::BTreeMap<String, super::registry::ToolDescriptor> {
         let mut tools = self.registry.snapshot(&server::skill_policy()).tools;
+        tools.retain(|_, tool| {
+            !tool
+                .capabilities
+                .contains(&super::registry::ToolCapability::CodeSearch)
+        });
         if let Some(rules) = &self.rules {
             let allowed = policy::allowed(self.registry.definitions(), rules, project);
             tools.retain(|name, _| allowed.contains(name));
