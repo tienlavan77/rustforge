@@ -14,7 +14,9 @@ use super::{
     checksum,
     error::FileServiceError,
     excerpt,
-    model::{ExcerptPattern, FileContent, FileMetadata, FileWriteResult},
+    model::{
+        ExcerptPattern, FileContent, FileFingerprint, FileMetadata, FileWriteResult, SearchScope,
+    },
     path_policy,
 };
 
@@ -26,10 +28,170 @@ pub struct FileService {
 }
 
 impl FileService {
+    /// Read only an operator-selected bootstrap dotenv file without a project or database pool.
+    /// Chỉ đọc file dotenv bootstrap do operator chọn, không cần project hoặc pool database.
+    /// This trusted bootstrap boundary is crate-private and is never exposed to project clients.
+    /// Boundary bootstrap tin cậy này chỉ dùng trong crate, không được expose cho client project.
+    pub(crate) fn read_control_plane_env(
+        path: &Path,
+    ) -> io::Result<std::collections::HashMap<String, String>> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ForgeRust config exceeds 64 KiB",
+            ));
+        }
+        let mut values = std::collections::HashMap::new();
+        for entry in dotenvy::from_read_iter(bytes.as_slice()) {
+            let (key, value) = entry.map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid ForgeRust dotenv syntax (value redacted)",
+                )
+            })?;
+            values.entry(key).or_insert(value);
+        }
+        Ok(values)
+    }
+
     /// Create a FileService backed by the project database pool.
     /// Tạo FileService dùng database pool để tra cứu project.
     pub fn new(pool: MySqlPool) -> Self {
         Self { pool }
+    }
+
+    /// Resolve a project-scoped search root and optional relative target through FileService.
+    /// Resolve root tìm kiếm theo project và target tương đối qua FileService.
+    pub async fn resolve_search_scope(
+        &self,
+        project_id: u64,
+        relative_path: Option<&str>,
+    ) -> Result<SearchScope, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let relative_path = relative_path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || Self::search_scope_at(&root, relative_path.as_deref()))
+            .await
+            .map_err(|error| FileServiceError::Filesystem(io::Error::other(error)))?
+    }
+
+    /// Look up the indexed checksum for one exact project-relative file path.
+    /// Tra checksum đã index của một path tương đối chính xác trong project.
+    /// The project scope and binary path comparison prevent cross-project reads.
+    /// Project scope và so sánh path nhị phân ngăn việc đọc chéo project.
+    pub async fn indexed_checksum(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<Option<String>, FileServiceError> {
+        sqlx::query_scalar(
+            "SELECT sha256 FROM code_index_files WHERE project_id=? AND BINARY path=? LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(relative_path)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(FileServiceError::from)
+    }
+
+    /// Look up indexed symbol spans in one exact project-relative file by name or symbol key.
+    /// Tra khoảng dòng symbol đã index trong một file chính xác của project theo tên hoặc symbol key.
+    /// Preserves project scope and returns deterministic candidates for ambiguity checks.
+    /// Giữ nguyên project scope và trả candidate deterministic để kiểm tra mơ hồ.
+    pub async fn indexed_symbol_spans(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        symbol: &str,
+    ) -> Result<Vec<(String, String, u32, u32)>, FileServiceError> {
+        sqlx::query_as(
+            "SELECT s.symbol_key, s.name, s.start_line, s.end_line \
+             FROM code_index_symbols s \
+             JOIN code_index_files f ON f.id = s.file_id AND f.project_id = s.project_id \
+             WHERE f.project_id = ? AND BINARY f.path = ? AND (s.symbol_key = ? OR s.name = ?) \
+             ORDER BY (s.symbol_key = ?) DESC, s.start_line ASC, s.end_line ASC, s.symbol_key ASC \
+             LIMIT 10",
+        )
+        .bind(project_id)
+        .bind(relative_path)
+        .bind(symbol)
+        .bind(symbol)
+        .bind(symbol)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(FileServiceError::from)
+    }
+
+    /// Resolve a bounded batch of exact project/path/line matches against fresh file checksums.
+    /// Resolve batch match project/path/line chính xác với checksum file hiện hành.
+    /// Ambiguous equal spans and stale index files remain unresolved; nested spans prefer the smallest.
+    /// Span bằng nhau mơ hồ và index cũ không được resolve; span lồng nhau ưu tiên nhỏ nhất.
+    pub async fn indexed_symbols_for_matches(
+        &self,
+        project_id: u64,
+        matches: &[(String, u64)],
+    ) -> Result<std::collections::HashMap<(String, u64), (String, String)>, FileServiceError> {
+        let mut result = std::collections::HashMap::new();
+        if matches.is_empty() || matches.len() > 50 {
+            return Ok(result);
+        }
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT f.path,f.sha256,s.symbol_key,s.start_line,s.end_line FROM code_index_symbols s JOIN code_index_files f ON f.id=s.file_id AND f.project_id=s.project_id WHERE f.project_id=",
+        );
+        query.push_bind(project_id).push(" AND (");
+        for (i, (path, line)) in matches.iter().enumerate() {
+            if i > 0 {
+                query.push(" OR ");
+            }
+            query
+                .push("(BINARY f.path=")
+                .push_bind(path)
+                .push(" AND s.start_line<=")
+                .push_bind(*line)
+                .push(" AND s.end_line>=")
+                .push_bind(*line)
+                .push(")");
+        }
+        query.push(") ORDER BY f.path,s.start_line,s.end_line,s.symbol_key LIMIT 5001");
+        let rows: Vec<(String, String, String, u32, u32)> =
+            query.build_query_as().fetch_all(&self.pool).await?;
+        if rows.len() > 5000 {
+            return Ok(result);
+        }
+        let mut current = std::collections::HashMap::new();
+        for (path, _) in matches {
+            if !current.contains_key(path) {
+                let scope = self.resolve_search_scope(project_id, Some(path)).await?;
+                if let Some(bytes) = Self::read_search_file(&scope, path, 10 * 1024 * 1024)? {
+                    current.insert(path.clone(), checksum::calculate(&bytes));
+                }
+            }
+        }
+        for (path, line) in matches {
+            let mut candidates: Vec<_> = rows
+                .iter()
+                .filter(|(p, sha, _, start, end)| {
+                    p == path
+                        && current.get(path) == Some(sha)
+                        && *start > 0
+                        && *end >= *start
+                        && *line >= *start as u64
+                        && *line <= *end as u64
+                })
+                .collect();
+            candidates.sort_by_key(|(_, _, _, start, end)| end - start);
+            if let Some(first) = candidates.first() {
+                if candidates
+                    .get(1)
+                    .is_some_and(|second| second.4 - second.3 == first.4 - first.3)
+                {
+                    continue;
+                }
+                result.insert((path.clone(), *line), (first.2.clone(), first.1.clone()));
+            }
+        }
+        Ok(result)
     }
 
     /// Create the configured project root for a new project fixture or project lifecycle.
@@ -90,6 +252,80 @@ impl FileService {
             return Err(FileServiceError::ReadLimitExceeded);
         }
         Ok(content)
+    }
+
+    /// Read project-scoped file metadata through the root policy boundary.
+    /// Đọc metadata file theo project qua boundary policy root.
+    pub async fn file_fingerprint(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+    ) -> Result<FileFingerprint, FileServiceError> {
+        let root = self.root(project_id).await?;
+        let path = path_policy::resolve(&root, relative_path)?;
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(FileServiceError::FileNotFound);
+        }
+        Ok(FileFingerprint {
+            size: metadata.len(),
+            modified_at: metadata.modified().ok(),
+        })
+    }
+
+    /// Restore a regular file's mtime through a confined handle after checksum validation.
+    /// Khôi phục mtime file thường qua handle trong root sau khi kiểm tra checksum.
+    /// Content is bounded to 10 MiB; protected paths and symlinks are rejected.
+    /// Nội dung giới hạn 10 MiB; từ chối path nhạy cảm và symlink.
+    pub async fn set_file_modified(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        expected_checksum: &str,
+        modified: std::time::SystemTime,
+    ) -> Result<(), FileServiceError> {
+        let root = self.root(project_id).await?;
+        let root = fs::canonicalize(root)?;
+        let path = Self::search_resolve(&root, relative_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(0x20000); // O_NOFOLLOW
+        }
+        let mut file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(FileServiceError::FileNotFound);
+        }
+        Self::search_resolve(&root, relative_path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            let relative = opened
+                .strip_prefix(&root)
+                .map_err(|_| FileServiceError::SymlinkOutsideProjectRoot)?;
+            if path_policy::is_denied_path(&relative.to_string_lossy()) {
+                return Err(FileServiceError::ProtectedPath(relative_path.into()));
+            }
+        }
+        let mut content = Vec::new();
+        (&mut file)
+            .take(10 * 1024 * 1024 + 1)
+            .read_to_end(&mut content)?;
+        if content.len() > 10 * 1024 * 1024 {
+            return Err(FileServiceError::ReadLimitExceeded);
+        }
+        let actual = checksum::calculate(&content);
+        if actual != expected_checksum {
+            return Err(FileServiceError::ChecksumMismatch {
+                expected: expected_checksum.into(),
+                actual,
+            });
+        }
+        file.set_modified(modified)?;
+        Ok(())
     }
 
     /// Write a file atomically after validating its expected checksum.
@@ -405,7 +641,7 @@ impl FileService {
 
     /// Atomically replace a file using a temporary file in the same directory.
     /// Thay thế file atomic bằng file tạm trong cùng thư mục.
-    fn atomic_write(&self, path: &Path, content: &[u8]) -> Result<(), FileServiceError> {
+    pub(super) fn atomic_write(&self, path: &Path, content: &[u8]) -> Result<(), FileServiceError> {
         let parent = path
             .parent()
             .ok_or_else(|| FileServiceError::InvalidRelativePath(path.display().to_string()))?;

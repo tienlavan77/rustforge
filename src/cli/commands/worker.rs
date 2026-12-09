@@ -1,9 +1,8 @@
-//! CLI entrypoint for one isolated project worker process.
-//! Entry point CLI cho một process worker project được cô lập.
+//! Isolated project worker startup using only the ForgeRust control-plane database.
+//! Khởi động worker project cô lập, chỉ dùng database control-plane của ForgeRust.
 
 use crate::{
-    config::Settings,
-    infrastructure::database::pool::create_pool,
+    cli::project_context::create_worker_cli_pool,
     modules::{
         code_index::{job_queue::IndexJobQueue, scope::CodeIndexScope},
         projects::worker_manager,
@@ -12,16 +11,10 @@ use crate::{
     worker::{context::WorkerContext, file_watcher::SourceWatcher, runner},
 };
 
-/// Start a worker process after validating its project scope and active state.
-/// Khởi động worker sau khi kiểm tra scope và trạng thái active của project.
+/// Start a scoped worker without reading the managed application's `.env` or JWT settings.
+/// Khởi động worker đúng scope mà không đọc `.env` hay cấu hình JWT của application.
 pub async fn execute(project_id: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let worker_database = crate::config::DatabaseSettings {
-        url: settings.database.url.clone(),
-        max_connections: settings.worker.max_connections,
-        acquire_timeout_secs: settings.worker.acquire_timeout_secs,
-    };
-    let pool = create_pool(&worker_database).await?;
+    let pool = create_worker_cli_pool().await?;
     let project_id = match project_id {
         Some(project_id) => project_id,
         None => {
@@ -31,11 +24,16 @@ pub async fn execute(project_id: Option<u64>) -> Result<(), Box<dyn std::error::
     };
     let context = WorkerContext::new(project_id, pool.clone())?;
     let managed = std::env::var_os("FORGERUST_MANAGED_WORKER").is_some();
-    let result = if worker_manager::claim(&pool, project_id, managed).await? {
-        run_watcher(&context).await
-    } else {
-        Ok(())
-    };
+    let result = async {
+        if worker_manager::claim(&pool, project_id, managed).await? {
+            run_watcher(&context).await
+        } else {
+            Err(AppError::Conflict(
+                "Worker ownership was not granted".into(),
+            ))
+        }
+    }
+    .await;
     let error = result.as_ref().err().map(ToString::to_string);
     let finished =
         worker_manager::finish(&pool, project_id, std::process::id(), error.as_deref()).await;
@@ -45,8 +43,8 @@ pub async fn execute(project_id: Option<u64>) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Run the watcher and queue consumer until ownership is released or a signal arrives.
-/// Chạy watcher và bộ xử lý hàng đợi tới khi mất quyền sở hữu hoặc nhận tín hiệu.
+/// Register the watcher, acknowledge readiness, then scan and consume the project queue.
+/// Đăng ký watcher, xác nhận sẵn sàng rồi quét và xử lý hàng đợi của project.
 async fn run_watcher(context: &WorkerContext) -> Result<(), AppError> {
     let project_id = context.project_id;
     let pool = &context.pool;
@@ -59,6 +57,9 @@ async fn run_watcher(context: &WorkerContext) -> Result<(), AppError> {
                 AppError::InternalServerError(format!("Source folder lookup failed: {error}"))
             })?;
     let watcher = SourceWatcher::start(context, source_folder).await?;
+    crate::worker::heartbeat::update(pool, project_id)
+        .await
+        .map_err(|error| AppError::InternalServerError(error.to_string()))?;
     tracing::info!(project_id, "Project source watcher registered");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

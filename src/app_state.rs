@@ -2,6 +2,7 @@
 //! State database và các service dùng chung được truyền tới handler.
 
 use sqlx::MySqlPool;
+use std::sync::Arc;
 
 use crate::{
     config::{AuthSettings, WorkerSettings},
@@ -35,6 +36,7 @@ pub struct AppState {
     pub files: FileService,
     pub workers: WorkerManager,
     pub mcp_http: crate::modules::mcp::http::HttpMcpState,
+    pub code_cache: Arc<crate::modules::tools::code_read::CodeCache>,
 }
 
 impl AppState {
@@ -73,6 +75,7 @@ impl AppState {
             files,
             workers,
             mcp_http: crate::modules::mcp::http::HttpMcpState::default(),
+            code_cache: Arc::new(crate::modules::tools::code_read::CodeCache::new()),
         }
     }
 }

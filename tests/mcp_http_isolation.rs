@@ -73,8 +73,8 @@ fn hit(response: &Value, skill: u64) -> &Value {
         .unwrap()
 }
 
-/// Verify concurrent project discovery, live loaders and stale evidence rejection over TCP.
-/// Kiểm tra tìm đồng thời theo project, loader thật và từ chối bằng chứng stale qua TCP.
+/// Verify project isolation, ingested snapshots and stale evidence rejection over TCP.
+/// Kiểm tra cách ly project, snapshot đã ingest và từ chối bằng chứng stale qua TCP.
 #[tokio::test]
 async fn http_project_a_b_global_scope() {
     // Change the global loader configuration only in a dedicated test process.
@@ -248,15 +248,35 @@ async fn http_project_a_b_global_scope() {
         .tool(&token, &sa, "skills_load", args_a.clone())
         .await
         .1;
-    assert_eq!(changed["error"]["message"], "skill_checksum_mismatch");
+    assert_eq!(
+        changed["result"]["structuredContent"]["content"],
+        "project A live"
+    );
+    catalog(
+        &fixture,
+        SkillScope::Project(a),
+        format!("a-{key}"),
+        "changed source",
+    )
+    .await;
+    let stale = http
+        .tool(&token, &sa, "skills_load", args_a.clone())
+        .await
+        .1;
+    assert_eq!(stale["error"]["message"], "skill_checksum_mismatch");
+    let found = http.tool(&token, &sa, "skills_discover", search).await.1;
+    let current = load_args(hit(&found, pa));
     fixture
         .state
         .files
         .delete_file(a, LOCATOR, &edited.checksum)
         .await
         .unwrap();
-    let missing = http.tool(&token, &sa, "skills_load", args_a).await.1;
-    assert_eq!(missing["error"]["message"], "skill_source_not_found");
+    let snapshot = http.tool(&token, &sa, "skills_load", current).await.1;
+    assert_eq!(
+        snapshot["result"]["structuredContent"]["content"],
+        "changed source"
+    );
     sqlx::query("DELETE FROM skills WHERE project_id IS NULL AND id=?")
         .bind(global)
         .execute(&fixture.state.db)

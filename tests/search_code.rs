@@ -13,7 +13,7 @@ use forgerust::{
         tools::code_search::{SearchRequest, SearchResultStatus, search},
     },
 };
-use sqlx::MySqlPool;
+use sqlx::{ConnectOptions, MySqlPool};
 use uuid::Uuid;
 
 /// Create a disposable project row and scope for search integration tests.
@@ -25,7 +25,14 @@ async fn project(pool: &MySqlPool) -> CodeIndexScope {
     )
     .bind(&n)
     .bind(&n)
-    .bind(format!("/tmp/{n}"))
+    .bind(
+        std::env::current_dir()
+            .unwrap()
+            .join(".forgerust/tmp")
+            .join(&n)
+            .to_str()
+            .unwrap(),
+    )
     .execute(pool)
     .await
     .unwrap()
@@ -99,6 +106,9 @@ async fn search_is_project_scoped_and_evidence_backed() {
             | forgerust::modules::tools::code_search::MatchedField::SymbolSummary
     )));
     assert!(hit.sha256.starts_with("sha256:"));
+    assert_eq!(hit.start_line, Some(4));
+    assert_eq!(hit.end_line, Some(5));
+    assert!(hit.start_line.unwrap() <= hit.end_line.unwrap());
     let none = search(
         &pool,
         SearchRequest {
@@ -604,6 +614,19 @@ async fn cli_search_json_process_smoke() {
         .unwrap();
     run_migrations(&pool).await.unwrap();
     let scope = project(&pool).await;
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(scope.project_id()).await.unwrap();
+    files
+        .write_file(
+            scope.project_id(),
+            ".forgerust/project.json",
+            serde_json::json!({"id":scope.project_id()})
+                .to_string()
+                .as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
     index(&pool, scope, "src/auth.rs", b"pub fn register_user() {}").await;
     sqlx::query("UPDATE code_index_metadata SET status='ready',index_version=1 WHERE project_id=?")
         .bind(scope.project_id())
@@ -611,6 +634,10 @@ async fn cli_search_json_process_smoke() {
         .await
         .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_forgerust"))
+        .env(
+            "FORGERUST_DATABASE_URL",
+            pool.connect_options().to_url_lossy().as_str(),
+        )
         .args([
             "project",
             "search",
@@ -642,6 +669,7 @@ async fn cli_search_json_process_smoke() {
             .iter()
             .all(|row| row["related"].is_array())
     );
+    files.remove_project_root(scope.project_id()).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)

@@ -1,5 +1,9 @@
-//! Shared deterministic tools for indexed project data.
-//! Các tool deterministic dùng chung cho dữ liệu project đã index.
+//! Shared deterministic tools for indexed, disk and staged project data.
+//! Tool deterministic dùng chung cho dữ liệu project đã index, trên đĩa và staged.
 
+pub mod code_grep;
+pub mod code_read;
+pub mod code_read_daemon;
 pub mod code_search;
+pub mod edit_overlay;
 pub mod skill_search;

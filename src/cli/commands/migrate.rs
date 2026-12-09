@@ -1,12 +1,15 @@
+//! Run migrations exclusively against the trusted ForgeRust control plane.
+//! Chỉ chạy migration trên control-plane ForgeRust tin cậy.
+
 use crate::{
-    config::Settings,
+    config::ControlPlaneSettings,
     infrastructure::database::{migration::run_migrations, pool::create_pool},
 };
 
 /// Execute database migration command.
 /// Thực thi lệnh database migration.
 pub async fn execute() -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
 
     let pool = create_pool(&settings.database).await?;
 

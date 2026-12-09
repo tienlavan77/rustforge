@@ -9,8 +9,7 @@ use std::{
 
 use crate::{
     cli::command::{ExcerptCommand, ExcludeCommand, IndexCommand, ProjectCommand},
-    config::Settings,
-    infrastructure::database::pool::create_pool,
+    cli::project_context::{create_project_cli_pool, resolve_project_context},
     modules::{
         code_index::{
             job_queue::IndexJobQueue, parser_registry::ParserRegistry, scope::CodeIndexScope,
@@ -90,10 +89,8 @@ async fn execute_search(
     related_limit: u32,
     include_non_resolved: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database).await?;
-    let files = FileService::new(pool.clone());
-    let id = resolve_project_id(project_id, &pool, &files).await?;
+    let pool = create_project_cli_pool().await?;
+    let (id, _files) = resolve_project_context(project_id, &pool).await?;
     let response = crate::modules::tools::code_search::search(
         &pool,
         crate::modules::tools::code_search::SearchRequest {
@@ -121,11 +118,15 @@ async fn execute_search(
         );
         for (i, r) in response.results.iter().enumerate() {
             println!(
-                "\n{}. {}\n   Symbol: {}\n   Kind: {}\n   Score: {}\n   Matched: {}\n   SHA-256: {}\n   Index version: {}\n   Status: {:?}",
+                "\n{}. {}\n   Symbol: {}\n   Kind: {}\n   Lines: {}\n   Score: {}\n   Matched: {}\n   SHA-256: {}\n   Index version: {}\n   Status: {:?}",
                 i + 1,
                 r.path,
                 r.symbol_key.as_deref().unwrap_or("-"),
                 r.kind.as_deref().unwrap_or("file"),
+                match (r.start_line, r.end_line) {
+                    (Some(start), Some(end)) => format!("{start}-{end}"),
+                    _ => "-".to_owned(),
+                },
                 r.score,
                 r.matched_fields
                     .iter()
@@ -148,10 +149,8 @@ async fn execute_worker_lifecycle(
     project_id: Option<u64>,
     action: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database).await?;
-    let files = FileService::new(pool.clone());
-    let project_id = resolve_project_id(project_id, &pool, &files).await?;
+    let pool = create_project_cli_pool().await?;
+    let (project_id, _files) = resolve_project_context(project_id, &pool).await?;
     use crate::modules::projects::worker_manager::{read_status, request_stop, start_detached};
     match action {
         "activate" | "restart" => {
@@ -179,8 +178,7 @@ async fn execute_worker_lifecycle(
 /// Execute code-index commands for an explicit ID or the verified current project.
 /// Chạy lệnh code index cho ID chỉ định hoặc project hiện tại đã xác minh.
 async fn execute_index(command: IndexCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database).await?;
+    let pool = create_project_cli_pool().await?;
     let files = FileService::new(pool.clone());
     match command {
         IndexCommand::Rebuild { project_id, clean } => {
@@ -370,27 +368,33 @@ pub async fn resolve_project_id_for_option(
 /// Execute watcher/index exclusion management through FileService.
 /// Thực thi quản lý loại trừ watcher/index thông qua FileService.
 async fn execute_exclude(command: ExcludeCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database).await?;
+    let pool = create_project_cli_pool().await?;
     let files = crate::modules::files::service::FileService::new(pool.clone());
+    let requested_id = match &command {
+        ExcludeCommand::List { project_id }
+        | ExcludeCommand::Add { project_id, .. }
+        | ExcludeCommand::Remove { project_id, .. }
+        | ExcludeCommand::Clear { project_id, .. } => *project_id,
+    };
+    let (project_id, _) = resolve_project_context(requested_id, &pool).await?;
     let result: Result<(), crate::modules::files::error::FileServiceError> = match command {
-        ExcludeCommand::List { project_id } => {
+        ExcludeCommand::List { .. } => {
             for pattern in files.read_excludes(project_id).await? {
                 println!("{}", pattern.pattern);
             }
             Ok(())
         }
-        ExcludeCommand::Add { project_id, path } => {
+        ExcludeCommand::Add { path, .. } => {
             let patterns = files.add_exclude(project_id, &path).await?;
             println!("Exclude added. Total paths: {}", patterns.len());
             Ok(())
         }
-        ExcludeCommand::Remove { project_id, path } => {
+        ExcludeCommand::Remove { path, .. } => {
             let patterns = files.remove_exclude(project_id, &path).await?;
             println!("Exclude removed. Total paths: {}", patterns.len());
             Ok(())
         }
-        ExcludeCommand::Clear { project_id, yes } => {
+        ExcludeCommand::Clear { yes, .. } => {
             if !yes {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -414,8 +418,7 @@ async fn execute_create(command: ProjectCommand) -> Result<(), Box<dyn std::erro
     // Check the filesystem before loading database settings so path errors are
     // reported even when DATABASE_URL is missing or invalid.
     input.root_path = validate_root_path(&input.root_path)?;
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database)
+    let pool = create_project_cli_pool()
         .await
         .map_err(|_| io::Error::other("Could not connect to the project database"))?;
     let result = create_project(&pool, input).await;
@@ -437,11 +440,16 @@ async fn execute_create(command: ProjectCommand) -> Result<(), Box<dyn std::erro
 /// Execute an excerpt policy CLI operation through the shared FileService.
 /// Thực thi thao tác excerpt qua FileService dùng chung.
 async fn execute_excerpt(command: ExcerptCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
-    let pool = create_pool(&settings.database).await?;
+    let pool = create_project_cli_pool().await?;
     let files = crate::modules::files::service::FileService::new(pool.clone());
+    let requested_id = match &command {
+        ExcerptCommand::List { project_id }
+        | ExcerptCommand::Add { project_id, .. }
+        | ExcerptCommand::Remove { project_id, .. } => *project_id,
+    };
+    let (project_id, _) = resolve_project_context(requested_id, &pool).await?;
     let result: Result<(), crate::modules::files::error::FileServiceError> = match command {
-        ExcerptCommand::List { project_id } => {
+        ExcerptCommand::List { .. } => {
             let patterns = files.read_excerpt(project_id).await?;
             for pattern in patterns {
                 println!("{}", pattern.pattern);
@@ -449,7 +457,7 @@ async fn execute_excerpt(command: ExcerptCommand) -> Result<(), Box<dyn std::err
             Ok(())
         }
         ExcerptCommand::Add {
-            project_id,
+            project_id: _,
             pattern,
         } => {
             let patterns = files.add_excerpt_pattern(project_id, &pattern).await?;
@@ -457,7 +465,7 @@ async fn execute_excerpt(command: ExcerptCommand) -> Result<(), Box<dyn std::err
             Ok(())
         }
         ExcerptCommand::Remove {
-            project_id,
+            project_id: _,
             pattern,
         } => {
             let patterns = files.remove_excerpt_pattern(project_id, &pattern).await?;

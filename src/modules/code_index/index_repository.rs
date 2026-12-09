@@ -69,8 +69,18 @@ async fn replace_file_once(
     .await?;
     if let Some((id, checksum)) = prior {
         if checksum == scanned.checksum {
-            transaction.commit().await?;
-            return Ok(());
+            let has_stale_test_relation: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_file_id=? AND resolution_status='stale'",
+            )
+            .bind(scope.project_id())
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+            if has_stale_test_relation == 0 {
+                transaction.commit().await?;
+                return Ok(());
+            }
         }
         invalidate_dependents(&mut transaction, scope, id).await?;
         invalidate_test_relations(&mut transaction, scope, id).await?;
@@ -171,6 +181,13 @@ async fn replace_file_once(
             .bind(scope.project_id()).bind(file_id).bind(edge.line)
             .bind(edge.target.as_deref().unwrap_or(&edge.name)).execute(&mut *transaction).await?;
     }
+    delete_removed_test_relations(
+        &mut transaction,
+        scope,
+        file_id,
+        &scanned.parse_result.tests,
+    )
+    .await?;
     for test in &scanned.parse_result.tests {
         let source_file_id =
             resolve_test_source(&mut transaction, scope, test.target_hint.as_deref()).await?;
@@ -190,6 +207,58 @@ async fn replace_file_once(
     transaction.commit().await.map_err(db_error)
 }
 
+/// Remove only test relations whose candidates disappeared from the replacement file.
+/// Chỉ xóa quan hệ test khi candidate biến mất khỏi file được thay projection.
+async fn delete_removed_test_relations(
+    transaction: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    scope: CodeIndexScope,
+    file_id: u64,
+    tests: &[crate::modules::code_index::model::TestCandidate],
+) -> Result<(), CodeIndexError> {
+    let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();
+    if names.is_empty() {
+        sqlx::query("DELETE FROM code_index_tests WHERE project_id=? AND test_file_id=?")
+            .bind(scope.project_id())
+            .bind(file_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(db_error)?;
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat_n("?", names.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = format!(
+        "DELETE FROM code_index_tests WHERE project_id=? AND test_file_id=? AND test_name NOT IN ({placeholders})"
+    );
+    let mut query = sqlx::query(&query).bind(scope.project_id()).bind(file_id);
+    for name in &names {
+        query = query.bind(name);
+    }
+    query.execute(&mut **transaction).await.map_err(db_error)?;
+    for test in tests {
+        let Some(target_hint) = test.target_hint.as_deref() else {
+            sqlx::query("DELETE FROM code_index_tests WHERE project_id=? AND test_file_id=? AND test_name=?")
+                .bind(scope.project_id())
+                .bind(file_id)
+                .bind(&test.name)
+                .execute(&mut **transaction)
+                .await
+                .map_err(db_error)?;
+            continue;
+        };
+        sqlx::query("DELETE FROM code_index_tests WHERE project_id=? AND test_file_id=? AND test_name=? AND (target_path_hint IS NULL OR target_path_hint<>?)")
+            .bind(scope.project_id())
+            .bind(file_id)
+            .bind(&test.name)
+            .bind(target_hint)
+            .execute(&mut **transaction)
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 /// Resolve persisted test target hints after the referenced source file is indexed.
 /// Resolve target hint test đã lưu sau khi source file được index.
 async fn resolve_pending_test_relations(
@@ -197,7 +266,7 @@ async fn resolve_pending_test_relations(
     scope: CodeIndexScope,
     path: &str,
 ) -> Result<(), CodeIndexError> {
-    sqlx::query("UPDATE code_index_tests t JOIN code_index_files f ON f.project_id=t.project_id AND f.path=t.target_path_hint SET t.source_file_id=f.id,t.source_sha256_snapshot=f.sha256,t.resolution_status='resolved',t.resolution_reason=NULL,t.index_version=f.index_version,t.graph_version=NULL WHERE t.project_id=? AND t.target_path_hint=? AND t.resolution_status<>'resolved'")
+    sqlx::query("UPDATE code_index_tests t JOIN code_index_files f ON f.project_id=t.project_id AND f.path=t.target_path_hint SET t.source_file_id=f.id,t.source_sha256_snapshot=f.sha256,t.resolution_status='resolved',t.resolution_reason=NULL,t.index_version=f.index_version,t.graph_version=NULL WHERE t.project_id=? AND t.target_path_hint=? AND t.resolution_status='unresolved'")
         .bind(scope.project_id()).bind(path).execute(&mut **transaction).await.map_err(db_error)?;
     Ok(())
 }
@@ -278,7 +347,6 @@ async fn delete_file_edges(
         "code_index_calls",
         "code_index_references",
         "code_index_dependencies",
-        "code_index_tests",
     ] {
         let query = if table == "code_index_edge_candidates"
             || table == "code_index_imports"

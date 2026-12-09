@@ -3,3 +3,4 @@
 pub mod command;
 pub mod commands;
 pub mod dispatcher;
+pub mod project_context;

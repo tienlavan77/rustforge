@@ -4,6 +4,8 @@
 use sqlx::MySqlPool;
 
 use crate::modules::files::service::FileService;
+use crate::modules::tools::code_read::CodeCache;
+use std::sync::Arc;
 
 use super::{db_guard::WorkerDbGuard, error::WorkerError};
 
@@ -14,6 +16,7 @@ pub struct WorkerContext {
     pub project_id: u64,
     pub pool: MySqlPool,
     pub file_service: FileService,
+    pub code_cache: Arc<CodeCache>,
 }
 
 impl WorkerContext {
@@ -28,6 +31,7 @@ impl WorkerContext {
             project_id,
             pool,
             file_service,
+            code_cache: Arc::new(CodeCache::new()),
         })
     }
 

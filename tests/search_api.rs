@@ -189,6 +189,8 @@ async fn project_search_http_contract_is_authenticated_and_bounded() {
     assert_eq!(body["project_id"].as_u64(), Some(project_id));
     assert!(body["results"].is_array());
     assert!(body["results"][0]["related"].is_array());
+    assert_eq!(body["results"][0]["start_line"], 1);
+    assert_eq!(body["results"][0]["end_line"], 1);
     let invalid = app_search_status(project_id, pool.clone(), &token, "limit=0").await;
     assert_eq!(invalid, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -243,14 +245,29 @@ async fn cli_and_http_search_have_domain_parity() {
     run_migrations(&pool).await.unwrap();
     let auth = auth_settings();
     let name = format!("phase3-parity-{}", Uuid::new_v4().simple());
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".forgerust/tmp")
+        .join(&name);
     let project_id = sqlx::query("INSERT INTO projects(name,slug,root_path) VALUES (?,?,?)")
         .bind(&name)
         .bind(&name)
-        .bind(format!("/tmp/{name}"))
+        .bind(root.to_str().unwrap())
         .execute(&pool)
         .await
         .unwrap()
         .last_insert_id();
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(project_id).await.unwrap();
+    files
+        .write_file(
+            project_id,
+            ".forgerust/project.json",
+            serde_json::json!({"id":project_id}).to_string().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
     let scope = CodeIndexScope::new(project_id).unwrap();
     let source = b"pub fn register_user() {}";
     let scanned = parse_scanned_file(
@@ -268,6 +285,7 @@ async fn cli_and_http_search_have_domain_parity() {
         .unwrap();
     let token = admin_token(&pool, &auth).await;
     let cli = Command::new(env!("CARGO_BIN_EXE_forgerust"))
+        .env("FORGERUST_DATABASE_URL", &settings.database.url)
         .args([
             "project",
             "search",
@@ -303,6 +321,7 @@ async fn cli_and_http_search_have_domain_parity() {
     let http_json: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(cli_json, http_json);
+    files.remove_project_root(project_id).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(project_id)
         .execute(&pool)
@@ -319,14 +338,29 @@ async fn cli_and_http_tests_relation_parity() {
     run_migrations(&pool).await.unwrap();
     let auth = auth_settings();
     let name = format!("phase4-r30-tests-parity-{}", Uuid::new_v4().simple());
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(".forgerust/tmp")
+        .join(&name);
     let project_id = sqlx::query("INSERT INTO projects(name,slug,root_path) VALUES (?,?,?)")
         .bind(&name)
         .bind(&name)
-        .bind(format!("/tmp/{name}"))
+        .bind(root.to_str().unwrap())
         .execute(&pool)
         .await
         .unwrap()
         .last_insert_id();
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(project_id).await.unwrap();
+    files
+        .write_file(
+            project_id,
+            ".forgerust/project.json",
+            serde_json::json!({"id":project_id}).to_string().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
     let scope = CodeIndexScope::new(project_id).unwrap();
     let registry = ParserRegistry::with_supported_languages();
     for (path, source) in [
@@ -343,6 +377,7 @@ async fn cli_and_http_tests_relation_parity() {
     reconcile_project(&pool, scope).await.unwrap();
     let token = admin_token(&pool, &auth).await;
     let cli = Command::new(env!("CARGO_BIN_EXE_forgerust"))
+        .env("FORGERUST_DATABASE_URL", &settings.database.url)
         .args([
             "project",
             "search",
@@ -393,6 +428,7 @@ async fn cli_and_http_tests_relation_parity() {
             .iter()
             .all(|edge| edge["resolution_status"] == "resolved")
     );
+    files.remove_project_root(project_id).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(project_id)
         .execute(&pool)

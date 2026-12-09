@@ -12,7 +12,7 @@ use forgerust::{
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
+use sqlx::{ConnectOptions, MySqlPool, mysql::MySqlPoolOptions};
 use std::{
     env,
     time::{SystemTime, UNIX_EPOCH},
@@ -45,11 +45,10 @@ fn settings() -> AuthSettings {
 /// Connect and migrate the MariaDB test database.
 /// Kết nối và migrate database MariaDB dùng cho test.
 async fn pool() -> MySqlPool {
-    dotenvy::dotenv().ok();
-    let url = env::var("DATABASE_URL").expect("DATABASE_URL is required");
+    let settings = forgerust::config::Settings::from_env().unwrap();
     let pool = MySqlPoolOptions::new()
         .max_connections(5)
-        .connect(&url)
+        .connect(&settings.database.url)
         .await
         .expect("database connection failed");
     run_migrations(&pool).await.expect("migrations failed");
@@ -222,13 +221,16 @@ mod lifecycle {
         let pool = pool().await;
         let auth = settings();
         let (user_id, token) = admin_token(&pool, &auth).await;
-        let root = env::temp_dir().join(format!("worker-lifecycle-{}", Uuid::new_v4()));
+        let root = env::current_dir()
+            .unwrap()
+            .join(".forgerust/tmp")
+            .join(format!("worker-lifecycle-{}", Uuid::new_v4()));
         let a = fixture(&pool, &root.join("a"), "only_a").await;
         let b = fixture(&pool, &root.join("b"), "only_b").await;
         sqlx::query("INSERT INTO code_index_jobs (project_id, path, event_type) VALUES (?, 'same.rs', 'scan')")
             .bind(b).execute(&pool).await.unwrap();
 
-        let (address, mut server) = start_server(&auth);
+        let (address, mut server) = start_server(&pool, &auth);
 
         let test_pool = pool.clone();
         let test_token = token.clone();
@@ -252,6 +254,10 @@ mod lifecycle {
                     409
                 );
                 let duplicate = Command::new(env!("CARGO_BIN_EXE_forgerust"))
+                    .env(
+                        "FORGERUST_DATABASE_URL",
+                        test_pool.connect_options().to_url_lossy().as_str(),
+                    )
                     .args(["project", "activate", "--project-id", &a.to_string()])
                     .output()
                     .await
@@ -288,7 +294,7 @@ mod lifecycle {
                 assert_eq!(symbols(&test_pool, a).await, ["only_a"]);
                 assert_eq!(symbols(&test_pool, b).await, ["only_b"]);
 
-                cli_action(a, "activate").await;
+                cli_action(&test_pool, a, "activate").await;
                 let (_, status) = send(address, &test_token, a, "worker").await.unwrap();
                 let cli_pid = status["process_id"].as_u64().unwrap() as u32;
                 wait_active(address, &test_token, a, cli_pid).await;
@@ -296,13 +302,13 @@ mod lifecycle {
                     send(address, &test_token, a, "activate").await.unwrap().0,
                     409
                 );
-                cli_action(a, "restart").await;
+                cli_action(&test_pool, a, "restart").await;
                 wait_exit(cli_pid).await;
                 let (_, status) = send(address, &test_token, a, "worker").await.unwrap();
                 let cli_replacement = status["process_id"].as_u64().unwrap() as u32;
                 assert_ne!(cli_pid, cli_replacement);
                 wait_active(address, &test_token, a, cli_replacement).await;
-                cli_action(a, "deactivate").await;
+                cli_action(&test_pool, a, "deactivate").await;
                 wait_exit(cli_replacement).await;
                 wait_active(address, &test_token, b, b_pid).await;
             })
@@ -337,11 +343,14 @@ mod lifecycle {
         let pool = pool().await;
         let auth = settings();
         let (user_id, token) = admin_token(&pool, &auth).await;
-        let root = env::temp_dir().join(format!("worker-shutdown-{}", Uuid::new_v4()));
+        let root = env::current_dir()
+            .unwrap()
+            .join(".forgerust/tmp")
+            .join(format!("worker-shutdown-{}", Uuid::new_v4()));
         let a = fixture(&pool, &root.join("a"), "managed_a").await;
         let b = fixture(&pool, &root.join("b"), "managed_b").await;
         let detached = fixture(&pool, &root.join("detached"), "independent").await;
-        let (address, mut server) = start_server(&auth);
+        let (address, mut server) = start_server(&pool, &auth);
         let server_pid = server.id().unwrap();
         let test_pool = pool.clone();
 
@@ -368,7 +377,7 @@ mod lifecycle {
                 assert_eq!(parent.trim().parse::<u32>().unwrap(), server_pid);
                 workers.push((id, pid));
             }
-            cli_action(detached, "activate").await;
+            cli_action(&test_pool, detached, "activate").await;
             let (_, detached_pid) = read_status(&test_pool, detached).await.unwrap();
             let detached_pid = detached_pid.unwrap();
             wait_active(address, &token, detached, detached_pid).await;
@@ -456,11 +465,15 @@ mod lifecycle {
 
     /// Start a real server on a temporary loopback port with test JWT settings.
     /// Chạy server thật trên cổng loopback tạm với cấu hình JWT dành cho test.
-    fn start_server(auth: &AuthSettings) -> (SocketAddr, tokio::process::Child) {
+    fn start_server(pool: &MySqlPool, auth: &AuthSettings) -> (SocketAddr, tokio::process::Child) {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
         drop(socket);
         let server = Command::new(env!("CARGO_BIN_EXE_forgerust-server"))
+            .env(
+                "FORGERUST_DATABASE_URL",
+                pool.connect_options().to_url_lossy().as_str(),
+            )
             .env("APP_HOST", address.ip().to_string())
             .env("APP_PORT", address.port().to_string())
             .env("AUTH_JWT_SECRET", &auth.jwt_secret)
@@ -477,7 +490,6 @@ mod lifecycle {
     /// Register an inactive project with a same-named file and a unique symbol.
     /// Đăng ký project tắt với file cùng tên và symbol riêng.
     async fn fixture(pool: &MySqlPool, root: &Path, symbol: &str) -> u64 {
-        std::fs::create_dir_all(root).unwrap();
         let name = format!("lifecycle-{}", Uuid::new_v4());
         let id = sqlx::query("INSERT INTO projects (name, slug, root_path) VALUES (?, ?, ?)")
             .bind(&name)
@@ -487,7 +499,18 @@ mod lifecycle {
             .await
             .unwrap()
             .last_insert_id();
-        forgerust::modules::files::service::FileService::new(pool.clone())
+        let files = forgerust::modules::files::service::FileService::new(pool.clone());
+        files.create_project_root(id).await.unwrap();
+        files
+            .write_file(
+                id,
+                ".forgerust/project.json",
+                json!({"id":id}).to_string().as_bytes(),
+                None,
+            )
+            .await
+            .unwrap();
+        files
             .write_file(
                 id,
                 "same.rs",
@@ -540,10 +563,14 @@ mod lifecycle {
 
     /// Execute a lifecycle action through the built CLI and check its exit status.
     /// Chạy lệnh vòng đời qua CLI đã build và kiểm tra mã thoát.
-    async fn cli_action(id: u64, action: &str) {
+    async fn cli_action(pool: &MySqlPool, id: u64, action: &str) {
         let output = timeout(
             Duration::from_secs(24),
             Command::new(env!("CARGO_BIN_EXE_forgerust"))
+                .env(
+                    "FORGERUST_DATABASE_URL",
+                    pool.connect_options().to_url_lossy().as_str(),
+                )
                 .args(["project", action, "--project-id", &id.to_string()])
                 .kill_on_drop(true)
                 .output(),

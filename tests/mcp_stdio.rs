@@ -11,6 +11,7 @@ use forgerust::{
     config::Settings,
     infrastructure::database::{migration::run_migrations, pool::create_pool},
     modules::{
+        code_index::{job_queue::IndexJobQueue, scope::CodeIndexScope},
         files::service::FileService,
         skills::{
             ingest::{SkillIngestRequest, SkillIngestSource, ingest},
@@ -92,8 +93,10 @@ async fn exchange(cwd: &Path, global: &Path, options: &[&str], requests: &[Value
 fn responses(output: Output) -> Vec<Value> {
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "status={} stderr={} stdout={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout)
@@ -178,6 +181,362 @@ async fn binary_stdio_protocol() {
         assert_eq!(msg["error"]["message"], "invalid_request");
     }
     assert_eq!(messages[12]["result"], json!({}));
+}
+
+/// Exercise live code_search to code_read handoff through a real MCP subprocess.
+/// Kiểm tra handoff code_search sang code_read thật qua subprocess MCP.
+#[tokio::test]
+async fn binary_code_search_to_code_read_handoff() {
+    let settings = Settings::from_env().unwrap();
+    let pool = create_pool(&settings.database).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let roots = Roots::new();
+    let root = roots.0.join("code-read");
+    let project = register(&pool, &root).await;
+    let files = FileService::new(pool.clone());
+    let source = b"pub struct StdioCodeReadFixture;\nimpl StdioCodeReadFixture {\n    pub fn live_symbol(&self) {}\n}\n";
+    let written = files
+        .write_file(project, "src/fixture.rs", source, None)
+        .await
+        .unwrap();
+    let queue = IndexJobQueue::new(pool.clone());
+    let scope = CodeIndexScope::new(project).unwrap();
+    queue
+        .enqueue(scope, "src/fixture.rs", "rebuild", Some(&written.checksum))
+        .await
+        .unwrap();
+    let mut shutdown = tokio::sync::watch::channel(false).1;
+    forgerust::worker::index_worker::run_until_idle(
+        project,
+        pool.clone(),
+        files.clone(),
+        &mut shutdown,
+    )
+    .await
+    .unwrap();
+    let job_status: String = sqlx::query_scalar(
+        "SELECT status FROM code_index_jobs WHERE project_id=? AND path='src/fixture.rs' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(job_status, "completed");
+    let indexed_checksum: String = sqlx::query_scalar(
+        "SELECT sha256 FROM code_index_files WHERE project_id=? AND path='src/fixture.rs'",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexed_checksum, written.checksum);
+    sqlx::query("UPDATE code_index_metadata SET status='ready' WHERE project_id=?")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_forgerust"))
+        .args(["mcp-server", "--project-id", &project.to_string()])
+        .current_dir(&roots.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        call(3, "code_search", json!({"query":"live_symbol","limit":10})),
+    ];
+    for request in requests {
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let _initialize: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    let list: Value = serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    let names = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"code_search"));
+    assert!(names.contains(&"code_read"));
+    assert!(names.contains(&"code_grep"));
+    let search: Value = serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    let hit = &search["result"]["structuredContent"]["results"][0];
+    assert_eq!(hit["path"], "src/fixture.rs");
+    let grep = call(
+        31,
+        "code_grep",
+        json!({"mode":"matches","pattern":"live_symbol","include_symbols":true}),
+    );
+    stdin
+        .write_all(format!("{grep}\n").as_bytes())
+        .await
+        .unwrap();
+    let grep_response: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        grep_response["result"]["structuredContent"]["matches"][0]["path"],
+        "src/fixture.rs"
+    );
+    assert!(grep_response["result"]["structuredContent"]["matches"][0]["symbol_key"].is_string());
+    // Line-range arguments must be rejected by MCP schema.
+    // Tham số start_line/end_line phải bị schema MCP từ chối.
+    let rejected_lines = call(
+        40,
+        "code_read",
+        json!({"path":hit["path"],"start_line":1,"end_line":4}),
+    );
+    stdin
+        .write_all(format!("{rejected_lines}\n").as_bytes())
+        .await
+        .unwrap();
+    let rejected_response: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(rejected_response["error"]["message"], "invalid_request");
+
+    let read = call(
+        4,
+        "code_read",
+        json!({"path":hit["path"],"symbol":hit["name"],"expected_sha256":hit["sha256"]}),
+    );
+    stdin
+        .write_all(format!("{read}\n").as_bytes())
+        .await
+        .unwrap();
+    let response: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(
+        response["result"]["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("live_symbol")
+    );
+    assert_eq!(
+        response["result"]["structuredContent"]["sha256"],
+        written.checksum
+    );
+    assert_eq!(
+        response["result"]["structuredContent"]["stale_against_index"],
+        false
+    );
+
+    // Mutate source via FileService: code_read must reject stale_index until worker refreshes.
+    // Sửa source qua FileService: code_read phải trả stale_index cho tới khi worker cập nhật.
+    let updated_source = b"pub struct StdioCodeReadFixture;\nimpl StdioCodeReadFixture {\n    pub fn live_symbol(&self) {}\n    pub fn refreshed_symbol(&self) -> usize { 42 }\n}\n";
+    let updated = files
+        .write_file(
+            project,
+            "src/fixture.rs",
+            updated_source,
+            Some(&written.checksum),
+        )
+        .await
+        .unwrap();
+    assert_ne!(updated.checksum, written.checksum);
+
+    let stale_read = call(
+        5,
+        "code_read",
+        json!({"path":"src/fixture.rs","symbol":"live_symbol"}),
+    );
+    stdin
+        .write_all(format!("{stale_read}\n").as_bytes())
+        .await
+        .unwrap();
+    let stale_response: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stale_response["error"]["message"], "stale_index");
+    assert!(stale_response.get("result").is_none());
+
+    queue
+        .enqueue(scope, "src/fixture.rs", "modify", Some(&updated.checksum))
+        .await
+        .unwrap();
+    let mut refresh_shutdown = tokio::sync::watch::channel(false).1;
+    forgerust::worker::index_worker::run_until_idle(
+        project,
+        pool.clone(),
+        files.clone(),
+        &mut refresh_shutdown,
+    )
+    .await
+    .unwrap();
+    let refreshed_job_status: String = sqlx::query_scalar(
+        "SELECT status FROM code_index_jobs WHERE project_id=? AND path='src/fixture.rs' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refreshed_job_status, "completed");
+    let refreshed_checksum: String = sqlx::query_scalar(
+        "SELECT sha256 FROM code_index_files WHERE project_id=? AND path='src/fixture.rs'",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refreshed_checksum, updated.checksum);
+
+    let search_refreshed = call(
+        6,
+        "code_search",
+        json!({"query":"refreshed_symbol","limit":10}),
+    );
+    stdin
+        .write_all(format!("{search_refreshed}\n").as_bytes())
+        .await
+        .unwrap();
+    let search2: Value = serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    let hit2 = &search2["result"]["structuredContent"]["results"][0];
+    assert_eq!(hit2["path"], "src/fixture.rs");
+    assert_eq!(hit2["sha256"], updated.checksum);
+
+    let read_refreshed = call(
+        7,
+        "code_read",
+        json!({"path":hit2["path"],"symbol":hit2["symbol_key"],"expected_sha256":hit2["sha256"]}),
+    );
+    stdin
+        .write_all(format!("{read_refreshed}\n").as_bytes())
+        .await
+        .unwrap();
+    let response2: Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(
+        response2["result"]["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("refreshed_symbol")
+    );
+    assert_eq!(
+        response2["result"]["structuredContent"]["sha256"],
+        updated.checksum
+    );
+    assert_eq!(
+        response2["result"]["structuredContent"]["stale_against_index"],
+        false
+    );
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify a bound production MCP subprocess exposes and dispatches code_grep.
+/// Kiểm tra subprocess MCP production đã bind expose và dispatch code_grep.
+#[tokio::test]
+async fn binary_code_grep_bound_dispatch_and_validation() {
+    let settings = Settings::from_env().unwrap();
+    let pool = create_pool(&settings.database).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let roots = Roots::new();
+    let project = register(&pool, &roots.0).await;
+    let files = FileService::new(pool.clone());
+    files
+        .write_file(project, "src/greet.rs", b"needle\n", None)
+        .await
+        .unwrap();
+    let responses = exchange(&roots.0, &roots.0, &["--project-id", &project.to_string()], &[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_grep","arguments":{"mode":"matches","pattern":"needle"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_grep","arguments":{"mode":"matches","patterns":["needle"],"paths":["src"],"glob":["**/*.rs"],"iglob":null,"file_type":["rust"],"type_not":null,"case_mode":"sensitive","sort":"path","include_symbols":false,"limit":1}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_grep","arguments":{"mode":"matches","pattern":"needle","unknown":true}}}),
+    ]).await;
+    assert!(
+        responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "code_grep")
+    );
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["matches"][0]["path"],
+        "src/greet.rs"
+    );
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["matches"][0]["path"],
+        "src/greet.rs"
+    );
+    assert_eq!(responses[4]["error"]["message"], "invalid_request");
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Verify MCP code-grep isolation, denylist and unbound authorization boundaries.
+/// Kiểm tra isolation MCP code-grep, denylist và boundary authorization khi chưa bind.
+#[tokio::test]
+async fn binary_code_grep_security_matrix() {
+    let settings = Settings::from_env().unwrap();
+    let pool = create_pool(&settings.database).await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let roots = Roots::new();
+    let project = register(&pool, &roots.0).await;
+    let files = FileService::new(pool.clone());
+    files
+        .write_file(project, "src/ok.rs", b"secret needle", None)
+        .await
+        .unwrap();
+    let bound = exchange(
+        &roots.0,
+        &roots.0,
+        &["--project-id", &project.to_string()],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            call(
+                2,
+                "code_grep",
+                json!({"mode":"matches","pattern":"needle","path":".env"}),
+            ),
+            call(
+                3,
+                "code_grep",
+                json!({"mode":"matches","pattern":"needle","path":"/etc"}),
+            ),
+            call(
+                4,
+                "code_grep",
+                json!({"mode":"matches","pattern":"needle","project_id":project + 1}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(bound[1]["error"]["message"], "denied_path");
+    assert_eq!(bound[2]["error"]["message"], "invalid_path");
+    assert_eq!(bound[3]["error"]["message"], "invalid_request");
+    let unbound = exchange(
+        &Roots::new().0,
+        &roots.0,
+        &[],
+        &[
+            json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}),
+            call(6, "code_grep", json!({"mode":"matches","pattern":"needle"})),
+        ],
+    )
+    .await;
+
+    assert_eq!(unbound[1]["error"]["message"], "tool_not_allowed");
+    sqlx::query("DELETE FROM projects WHERE id=?")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 /// Spawn the real binary and verify a trusted side-channel notification precedes a response.

@@ -353,7 +353,6 @@ async fn live_worker_deletes_target_from_current_graph() -> TestResult {
 /// Verify a live worker invalidates a test relation after endpoint mutation.
 /// Kiểm tra worker live vô hiệu hóa quan hệ test sau khi endpoint thay đổi.
 #[tokio::test]
-#[ignore = "worker job completes but code_index_tests row is absent; production relation insert stage remains blocked"]
 async fn live_worker_invalidates_tests_relation_after_endpoint_modify() -> TestResult {
     let settings = Settings::from_env()?;
     let pool = create_pool(&settings.database).await?;
@@ -376,9 +375,16 @@ async fn live_worker_invalidates_tests_relation_after_endpoint_modify() -> TestR
             let test: (u64, String) = sqlx::query_as("SELECT id,sha256 FROM code_index_files WHERE project_id=? AND path='tests/auth.rs'").bind(id).fetch_one(&pool).await?;
             let waited = timeout(Duration::from_secs(10), async { loop { let row: Option<(String,String)> = sqlx::query_as("SELECT resolution_status,test_sha256_snapshot FROM code_index_tests WHERE project_id=? AND test_file_id=? AND source_file_id=?").bind(id).bind(test.0).bind(source.0).fetch_optional(&pool).await?; if row.is_some_and(|r| r.0 == "resolved" && r.1 == test.1) { return Ok::<(), sqlx::Error>(()); } sleep(Duration::from_millis(50)).await; } }).await;
             if waited.is_err() { let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_jobs WHERE project_id=? AND path='tests/auth.rs'").bind(id).fetch_one(&pool).await.unwrap_or(-1); let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_one(&pool).await.unwrap_or(-1); let _ = child.kill().await; return Err(io::Error::other(format!("initial test relation was not created project={id} test_file_id={} source_file_id={} jobs={jobs} pending={pending}", test.0, source.0)).into()); }
-            let changed = files.write_file(id, "tests/auth.rs", b"#[test] fn register_test() { assert!(true); }", Some(&test.1)).await?;
-            timeout(Duration::from_secs(10), async { loop { let status: Option<String> = sqlx::query_scalar("SELECT resolution_status FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_optional(&pool).await?; if status.as_deref() == Some("stale") { return Ok::<(), sqlx::Error>(()); } sleep(Duration::from_millis(50)).await; } }).await.map_err(|_| io::Error::other("test relation was not invalidated"))??;
-            assert_ne!(changed.checksum, test.1);
+            let changed = files.write_file(id, "src/auth.rs", b"pub fn register() { assert!(true); }", Some(&source.1)).await?;
+            let invalidation = timeout(Duration::from_secs(10), async { loop { let status: Option<String> = sqlx::query_scalar("SELECT resolution_status FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_optional(&pool).await?; if status.as_deref() == Some("stale") { return Ok::<(), sqlx::Error>(()); } sleep(Duration::from_millis(50)).await; } }).await;
+            if invalidation.is_err() {
+                let relation: Option<(String, String, Option<u64>)> = sqlx::query_as("SELECT resolution_status,test_sha256_snapshot,source_file_id FROM code_index_tests WHERE project_id=? AND test_file_id=?").bind(id).bind(test.0).fetch_optional(&pool).await?;
+                let indexed: Option<String> = sqlx::query_scalar("SELECT sha256 FROM code_index_files WHERE project_id=? AND id=?").bind(id).bind(test.0).fetch_optional(&pool).await?;
+                let jobs: Vec<(String, String)> = sqlx::query_as("SELECT event_type,status FROM code_index_jobs WHERE project_id=? AND path='tests/auth.rs' ORDER BY id DESC LIMIT 5").bind(id).fetch_all(&pool).await?;
+                return Err(io::Error::other(format!("test relation was not invalidated: relation={relation:?} indexed={indexed:?} jobs={jobs:?}")).into());
+            }
+            invalidation??;
+            assert_ne!(changed.checksum, source.1);
             let pid = child.id().unwrap(); Command::new("kill").args(["-TERM", &pid.to_string()]).status().await?; assert!(timeout(Duration::from_secs(10), child.wait()).await??.success());
             Ok::<(), Box<dyn Error>>(())
         }.await;
@@ -735,12 +741,19 @@ async fn production_worker_tests_relation_mutation_matrix() -> TestResult {
     let after_source = read_test_relation(&pool, project_a, "register_test")
         .await?
         .ok_or_else(|| io::Error::other("relation missing after source mutation"))?;
-    assert_eq!(after_source.0, "resolved");
+    assert_eq!(after_source.0, "stale");
+    assert_eq!(after_source.3, restored.3);
+
+    index_via_production(&pool, &files, project_a, "tests/auth.rs").await?;
+    let refreshed = read_test_relation(&pool, project_a, "register_test")
+        .await?
+        .ok_or_else(|| io::Error::other("relation missing after test refresh"))?;
+    assert_eq!(refreshed.0, "resolved");
     assert_eq!(
-        after_source.3.as_deref(),
+        refreshed.3.as_deref(),
         Some(changed_source.checksum.as_str())
     );
-    assert_ne!(after_source.3, restored.3);
+    assert_ne!(refreshed.3, restored.3);
 
     let test_file = files.read_file(project_a, "tests/auth.rs").await?;
     files

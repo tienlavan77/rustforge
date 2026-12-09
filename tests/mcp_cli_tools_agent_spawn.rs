@@ -61,7 +61,7 @@ async fn stdio_project_exposure_isolated_between_a_and_b() {
             "1",
             "--yes",
         ])
-        .env("DATABASE_URL", &fixture.settings.database.url)
+        .env("FORGERUST_DATABASE_URL", &fixture.settings.database.url)
         .env("AUTH_JWT_SECRET", &fixture.settings.auth.jwt_secret)
         .output()
         .unwrap();
@@ -134,7 +134,7 @@ async fn stdio_project_exposure_isolated_between_a_and_b() {
 fn spawn_exchange(database_url: &str, project_id: u64, requests: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_forgerust"))
         .args(["mcp-server", "--project-id", &project_id.to_string()])
-        .env("DATABASE_URL", database_url)
+        .env("FORGERUST_DATABASE_URL", database_url)
         .env(
             "AUTH_JWT_SECRET",
             "mcp-test-secret-mcp-test-secret-mcp-test",

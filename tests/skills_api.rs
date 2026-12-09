@@ -155,7 +155,8 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
         precedence: "project".into(),
         source_path: "test".into(),
     };
-    let mut global = metadata("global-live");
+    let global_slug = format!("global-live-{suffix}");
+    let mut global = metadata(&global_slug);
     global.precedence = "global".into();
     ingest(
         &pool,
@@ -174,7 +175,7 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
         SkillIngestRequest {
             scope: SkillScope::Project(a),
             source: SkillIngestSource::Api,
-            metadata: metadata("project-a-live"),
+            metadata: metadata(&format!("project-a-live-{suffix}")),
             content: "project-a-live".into(),
             references: vec![],
         },
@@ -186,7 +187,7 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
         SkillIngestRequest {
             scope: SkillScope::Project(b),
             source: SkillIngestSource::Api,
-            metadata: metadata("project-b-live"),
+            metadata: metadata(&format!("project-b-live-{suffix}")),
             content: "project-b-live".into(),
             references: vec![],
         },
@@ -219,7 +220,7 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
             Request::builder()
                 .method(Method::GET)
                 .uri(format!(
-                    "/api/projects/{a}/skills/search?query=live&limit=10"
+                    "/api/projects/{a}/skills/search?query={suffix}&limit=10"
                 ))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
@@ -239,7 +240,8 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM skills WHERE project_id IS NULL AND slug='global-live'")
+    sqlx::query("DELETE FROM skills WHERE project_id IS NULL AND slug=?")
+        .bind(global_slug)
         .execute(&pool)
         .await
         .unwrap();

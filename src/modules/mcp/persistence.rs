@@ -187,7 +187,7 @@ pub(super) async fn initialize(
         sqlx::query_scalar("SELECT revision FROM mcp_registry_head WHERE singleton=1 FOR UPDATE")
             .fetch_one(&mut *tx)
             .await?;
-    if current == 1 {
+    {
         for item in builtin_definitions() {
             let exists: Option<u64> =
                 sqlx::query_scalar("SELECT id FROM mcp_tools WHERE name=? AND version=?")
@@ -195,11 +195,28 @@ pub(super) async fn initialize(
                     .bind(&item.version)
                     .fetch_optional(&mut *tx)
                     .await?;
-            if exists.is_some() {
+            if let Some(existing_id) = exists {
+                if matches!(
+                    item.name.as_str(),
+                    "code_search" | "code_read" | "code_grep"
+                ) {
+                    sqlx::query(
+                        "UPDATE mcp_tools SET description=?, input_schema=?, schema_hash=? WHERE id=?",
+                    )
+                    .bind(&item.description)
+                    .bind(sqlx::types::Json(&item.input_schema))
+                    .bind(&item.schema_hash)
+                    .bind(existing_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 continue;
             }
             let id = insert(&mut tx, &item, "enabled").await?;
-            let scopes = if item.name == "code_search" {
+            let scopes = if matches!(
+                item.name.as_str(),
+                "code_search" | "code_read" | "code_grep"
+            ) {
                 vec![("project", "admin")]
             } else {
                 vec![("global", "authenticated"), ("project", "admin")]
@@ -298,7 +315,11 @@ pub(super) async fn stdio_visible_names(
     Ok(super::policy::allowed(
         definitions.iter().filter(|definition| {
             definition.status == ToolStatus::Enabled
-                && (project_id.is_some() || definition.name != "code_search")
+                && (project_id.is_some()
+                    || !matches!(
+                        definition.name.as_str(),
+                        "code_search" | "code_read" | "code_grep"
+                    ))
         }),
         &rules,
         project_id,
@@ -310,21 +331,22 @@ pub(super) async fn stdio_visible_names(
 async fn ensure_code_search_project_policy(
     conn: &mut MySqlConnection,
     tool_id: u64,
+    capability: &str,
 ) -> Result<(), McpAdminError> {
-    let denied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability='CodeSearch' AND effect='deny' AND status='active')")
-        .bind(tool_id)
+    let denied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability=? AND effect='deny' AND status='active')")
+        .bind(tool_id).bind(capability)
         .fetch_one(&mut *conn)
         .await?;
     if denied {
         return Ok(());
     }
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability='CodeSearch' AND effect='allow' AND status='active')")
-        .bind(tool_id)
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_tool_policies WHERE tool_id=? AND scope='project' AND project_id IS NULL AND principal_role='admin' AND capability=? AND effect='allow' AND status='active')")
+        .bind(tool_id).bind(capability)
         .fetch_one(&mut *conn)
         .await?;
     if !exists {
-        sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect,status) VALUES (?,'project','admin','CodeSearch','allow','active')")
-            .bind(tool_id)
+        sqlx::query("INSERT INTO mcp_tool_policies (tool_id,scope,principal_role,capability,effect,status) VALUES (?,'project','admin',?,'allow','active')")
+            .bind(tool_id).bind(capability)
             .execute(&mut *conn)
             .await?;
     }
@@ -334,9 +356,9 @@ async fn ensure_code_search_project_policy(
 /// Validate rows against immutable compiled manifest evidence before loading them.
 /// Kiểm tra các dòng bằng manifest biên dịch bất biến trước khi nạp.
 async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdminError> {
-    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 6")
+    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 16")
         .fetch_all(&mut *conn).await?;
-    if rows.len() > 5 {
+    if rows.len() > 8 {
         return Err(McpAdminError::Unavailable);
     }
     let mut definitions = Vec::new();
@@ -361,10 +383,14 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                     | ("skills_load", "skills_load")
                     | ("skills_discover_and_load", "skills_discover_and_load")
                     | ("code_search", "code_search")
+                    | ("code_read", "code_read")
+                    | ("code_grep", "code_grep")
                     | ("SkillsDiscover", "skills_discover")
                     | ("SkillsLoad", "skills_load")
                     | ("SkillsDiscoverAndLoad", "skills_discover_and_load")
                     | ("CodeSearch", "code_search")
+                    | ("CodeRead", "code_read")
+                    | ("CodeGrep", "code_grep")
             )
             || caps != expected
         {
@@ -492,8 +518,17 @@ pub(super) async fn mutate(
     };
     if old.is_none() {
         let tool_id = insert(&mut tx, &item, next).await?;
-        if name == "code_search" {
-            ensure_code_search_project_policy(&mut tx, tool_id).await?;
+        if matches!(name, "code_search" | "code_grep") {
+            ensure_code_search_project_policy(
+                &mut tx,
+                tool_id,
+                if name == "code_grep" {
+                    "CodeGrep"
+                } else {
+                    "CodeSearch"
+                },
+            )
+            .await?;
         } else {
             for (scope, role) in [("global", "authenticated"), ("project", "admin")] {
                 for capability in &item.capabilities {
@@ -508,14 +543,23 @@ pub(super) async fn mutate(
             }
         }
     } else {
-        if operation == Operation::Enable && name == "code_search" {
+        if operation == Operation::Enable && matches!(name, "code_search" | "code_grep") {
             let tool_id: u64 =
                 sqlx::query_scalar("SELECT id FROM mcp_tools WHERE name=? AND version=?")
                     .bind(name)
                     .bind(version)
                     .fetch_one(&mut *tx)
                     .await?;
-            ensure_code_search_project_policy(&mut tx, tool_id).await?;
+            ensure_code_search_project_policy(
+                &mut tx,
+                tool_id,
+                if name == "code_grep" {
+                    "CodeGrep"
+                } else {
+                    "CodeSearch"
+                },
+            )
+            .await?;
         }
         sqlx::query("UPDATE mcp_tools SET status=?, removed_at=IF(?='removed',UTC_TIMESTAMP(6),NULL) WHERE name=? AND version=?")
             .bind(next).bind(next)

@@ -9,7 +9,7 @@
 >
 > Benchmark evidence: `docs/search-code/last-phase/benchmark-report.md`
 >
-> Phạm vi: shared code search, CLI/HTTP evidence, benchmark/query-plan gate và các capability còn thiếu.
+> Phạm vi: shared code search, CLI/HTTP/MCP stdio evidence, benchmark/query-plan gate và các capability còn thiếu.
 >
 > Không thuộc phạm vi report này: skill search, embedding/LLM semantic search, và MCP HTTP/Streamable HTTP.
 
@@ -32,7 +32,8 @@ Relation fixture correctness: PASS bounded — production parser/index/reconcili
 Relation latency: PASS bounded — relation_rows=1, related=1
 Cursor pagination: NOT OPENED / DEFERRED
 Cache: NOT OPENED / DEFERRED
-MCP code-search adapter: NOT OPENED / OUT OF SCOPE hiện tại
+MCP stdio code-search adapter: PASS (project-scoped default built-in; see `report-register.md`)
+MCP HTTP / Streamable HTTP code-search: OUT OF SCOPE hiện tại
 FULLTEXT/projection: DEFERRED
 Full all-targets: PARTIAL — prior run failed mcp_http_isolation and skills_api
 Remote CI exact SHA: NOT VERIFIED
@@ -55,6 +56,12 @@ HTTP
   -> SearchRequest
   -> modules::tools::code_search::search
   -> SearchResponse
+
+MCP stdio
+  -> project-bound code_search tool
+  -> SearchRequest
+  -> modules::tools::code_search::search
+  -> SearchResponse (structuredContent)
 ```
 
 Các file chính:
@@ -64,6 +71,9 @@ src/modules/tools/code_search.rs
 src/modules/code_index/search_repository.rs
 src/cli/commands/project.rs
 src/modules/projects/search_handler.rs
+src/modules/mcp/server.rs
+src/modules/mcp/persistence.rs
+src/modules/mcp/registry.rs
 ```
 
 Boundary đã kiểm tra trong implementation:
@@ -81,7 +91,8 @@ related result giữ resolution/checksum/version evidence
 
 ## 3. Local test evidence carried forward
 
-Các suite targeted đã chạy thành công ở Revision 11 ngày 2026-12-07; Revision 12–13 không chạy lại test code.
+Các suite targeted được chạy fresh lại ở Mục 17 ngày 2026-12-07; các mốc
+Revision 11–14 bên dưới chỉ giữ lịch sử và không thay thế run mới.
 
 ### Code-search integration suite
 
@@ -286,20 +297,20 @@ CLI/HTTP parity
 
 ## 8. MCP code-search status
 
-MCP code-search chưa được triển khai trong current release chain:
+MCP stdio `code_search` đã được triển khai theo project/session binding hiện tại:
 
 ```text
-MCP SDK/transport: chưa có cho code search
-MCP authentication mapping: chưa có
-MCP project/session binding: chưa có
-MCP code-search serialization: chưa có
-MCP parity harness: chưa có
+MCP stdio project/session binding: PASS
+MCP stdio authentication and project isolation: PASS theo local harness
+MCP stdio code-search serialization: PASS (`structuredContent` dùng `SearchResponse`)
+MCP stdio parity path: PASS — không có SQL/ranking/scan riêng
 ```
 
 Trạng thái chính xác:
 
 ```text
-MCP code-search adapter: NOT OPENED / OUT OF SCOPE hiện tại
+MCP stdio code-search adapter: PASS (project-scoped default built-in)
+MCP HTTP / Streamable HTTP code-search: OUT OF SCOPE hiện tại
 ```
 
 Nếu có requirement mới, adapter phải dùng:
@@ -337,9 +348,10 @@ MCP HTTP/Streamable HTTP không được claim trong report này.
 | FULLTEXT/projection optimization | DEFERRED | chưa có bottleneck evidence |
 | Cursor pagination | DEFERRED / NOT OPENED | chưa có requirement/degradation gate |
 | Cache | DEFERRED / NOT OPENED | chưa có requirement/degradation gate |
-| MCP code-search adapter | OUT OF SCOPE / NOT OPENED | transport/auth/parity contract chưa được mở |
+| MCP stdio code-search adapter | PASS | project-bound tool, shared search path, local isolation/parity evidence |
+| MCP HTTP / Streamable HTTP code-search | OUT OF SCOPE | HTTP transport/auth/reconnect contract chưa mở |
 | Remote CI exact SHA | NOT VERIFIED trong run này | chưa chạy/đối chiếu fresh exact SHA |
-| Full all-targets | PARTIAL | Revision 10: failures in `mcp_http_isolation` and `skills_api`, outside code-search scope; not rerun for Revision 12–13 |
+| Full all-targets | PARTIAL | Revision 10: failures in `mcp_http_isolation` and `skills_api`, outside code-search scope; not rerun for this revision |
 | Full last-phase closure | OPEN | pending explicit maintainer/product acceptance decision |
 
 ## 10. Handoff cho maintainer/product
@@ -409,7 +421,8 @@ Production SLO: NOT CLAIMED
 FULLTEXT/projection: DEFERRED
 Cursor: DEFERRED
 Cache: DEFERRED
-MCP code-search: NOT OPENED / OUT OF SCOPE
+MCP stdio code-search: PASS (project-scoped default built-in)
+MCP HTTP / Streamable HTTP code-search: OUT OF SCOPE
 ```
 
 ## 14. Historical statuses — superseded by the Revision 12–13 handoff
@@ -542,7 +555,8 @@ full all-targets: PARTIAL/BLOCKED for this workstream
 owner/action: MCP/Skills maintainer must repair the live source/checksum and project-scope fixtures, then rerun both tests and the serial full suite
 ```
 
-Revision 14 did not modify production code. The bounded code-search evidence remains:
+Revision 14 did not modify production code. The bounded code-search evidence at
+that historical point remains:
 
 ```text
 search_code: 16 passed
@@ -560,9 +574,49 @@ Production SLO/scale: NOT CLAIMED
 Cursor: DEFERRED / NOT OPENED
 Cache: DEFERRED / NOT OPENED
 FULLTEXT/projection/index optimization: DEFERRED
-MCP code-search: NOT OPENED / OUT OF SCOPE
+MCP code-search: historical status was NOT OPENED / OUT OF SCOPE
 ```
 
-No cursor, cache, index optimization, MCP adapter, database restart, or remote
-CI claim was introduced. Last phase remains **OPEN** pending the explicit
-acceptance decision and resolution of the separately owned full-suite failures.
+No cursor, cache, index optimization, MCP HTTP adapter, database restart, or
+remote CI claim was introduced. At Revision 14, no MCP adapter claim was made;
+the later stdio adapter status is recorded in the current sections above. Last
+phase remains **OPEN** pending the explicit acceptance decision and resolution
+of the separately owned full-suite failures.
+
+## 17. Line-number metadata update — Revision 1 — 2026-12-07
+
+Implemented the line-number plan from `plan-line-numbers.md` (the requested
+`plan-line-number.md` path was not present). Existing
+`code_index_symbols.start_line` and `end_line` values now flow through the
+shared search path:
+
+```text
+code_index_symbols
+  -> SearchRow.start_line/end_line
+  -> SearchResult.start_line/end_line
+  -> CLI text/JSON, HTTP JSON, MCP stdio structuredContent
+```
+
+No migration, ranking, limit, project-scope guard, MCP input schema, schema
+hash, or raw-source response was changed. File-level rows return null line
+metadata; symbol rows return the parser's one-based inclusive range. CLI text
+output now includes `Lines: start-end` and uses `-` when unavailable.
+
+### Validation
+
+```text
+cargo check --all-targets                              PASS (existing warnings only)
+cargo fmt --check                                      PASS
+cargo test --test search_code --no-fail-fast ...        PASS — 16 passed, 0 failed, 0 ignored
+cargo test --test search_api --no-fail-fast ...        PASS — 5 passed, 0 failed, 0 ignored
+cargo test --test search_benchmark --no-fail-fast ...   PASS — 1 passed, 0 failed, 0 ignored
+cargo test --test mcp_cli_tools_local_mutation ...     PASS — 13 passed, 0 failed, 0 ignored
+cargo test --test mcp_reconciliation --no-fail-fast ... PASS — 1 passed, 0 failed, 0 ignored
+git diff --check                                        PASS
+```
+
+Fresh Revision 1 evidence includes Rust symbol ranges `4-5`, HTTP JSON `1-1`,
+MCP stdio JSON `1-1`, CLI/HTTP domain parity, and benchmark relation fixture
+`relation_rows=1`, `related=1`, with `errors=0`, `timeouts=0`, and
+`join_errors=0`. Full all-targets, remote CI and production SLO remain as
+classified above.

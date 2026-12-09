@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use sqlx::{MySql, MySqlPool, Transaction};
+use sqlx::{ConnectOptions, MySql, MySqlPool, Transaction};
 use tokio::{
     process::Command,
     sync::Mutex,
@@ -47,7 +47,7 @@ impl WorkerManager {
         if children.len() >= self.settings.max_active_workers {
             return Err(AppError::Conflict("Maximum active workers reached".into()));
         }
-        let (pid, mut child) = launch(&self.pool, project_id, true).await?;
+        let (pid, mut child) = launch(&self.pool, project_id, true, Some(&self.settings)).await?;
         children.insert(project_id, pid);
         drop(children);
 
@@ -91,21 +91,33 @@ impl WorkerManager {
 /// Launch a worker that outlives the CLI invocation.
 /// Mở worker tiếp tục chạy sau khi lệnh CLI thoát.
 pub async fn start_detached(pool: &MySqlPool, project_id: u64) -> Result<u32, AppError> {
-    let (pid, _) = launch(pool, project_id, false).await?;
+    let (pid, _) = launch(pool, project_id, false, None).await?;
     Ok(pid)
 }
 
-/// Reserve one project and publish the exact child PID before letting it start work.
-/// Giữ chỗ cho một project và ghi đúng PID trước khi worker xử lý dữ liệu.
+/// Reserve a project, pin the child's database to the parent's pool and await watcher readiness.
+/// Giữ chỗ project, gắn database worker với pool cha và chờ watcher sẵn sàng.
 async fn launch(
     pool: &MySqlPool,
     project_id: u64,
     supervised: bool,
+    worker_settings: Option<&WorkerSettings>,
 ) -> Result<(u32, tokio::process::Child), AppError> {
     let mut tx = pool.begin().await.map_err(database_error)?;
     lock_project(&mut tx, project_id).await?;
     ensure_available(&mut tx, project_id).await?;
     let mut command = Command::new(std::env::current_exe()?);
+    if let Some(settings) = worker_settings {
+        command
+            .env(
+                "FORGERUST_WORKER_DB_MAX_CONNECTIONS",
+                settings.max_connections.to_string(),
+            )
+            .env(
+                "FORGERUST_WORKER_DB_ACQUIRE_TIMEOUT_SECS",
+                settings.acquire_timeout_secs.to_string(),
+            );
+    }
     #[cfg(unix)]
     if !supervised {
         command.process_group(0);
@@ -113,6 +125,10 @@ async fn launch(
     let mut child = command
         .args(["worker", "--project-id", &project_id.to_string()])
         .env("FORGERUST_MANAGED_WORKER", "1")
+        .env(
+            "FORGERUST_DATABASE_URL",
+            pool.connect_options().to_url_lossy().as_str(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(if supervised {
             std::process::Stdio::inherit()
@@ -138,7 +154,56 @@ async fn launch(
         let _ = child.kill().await;
         return Err(error);
     }
+    if let Err(error) = wait_ready(pool, project_id, pid, &mut child).await {
+        let _ = child.kill().await;
+        finish(pool, project_id, pid, Some(&error.to_string())).await?;
+        return Err(error);
+    }
     Ok((pid, child))
+}
+
+/// Require a live child and its project-scoped watcher acknowledgment before reporting success.
+/// Chỉ báo thành công khi process con còn chạy và watcher xác nhận đúng project.
+async fn wait_ready(
+    pool: &MySqlPool,
+    project_id: u64,
+    pid: u32,
+    child: &mut tokio::process::Child,
+) -> Result<(), AppError> {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let exited = child.try_wait()?;
+            let (status, owner, error): (String, Option<u32>, Option<String>) = sqlx::query_as(
+                "SELECT status, process_id, error_message FROM project_workers WHERE project_id = ?",
+            )
+            .bind(project_id)
+            .fetch_one(pool)
+            .await
+            .map_err(database_error)?;
+            if let Some(exit) = exited {
+                return Err(AppError::InternalServerError(format!(
+                    "Worker for project {project_id} exited before ready ({exit}): {}",
+                    error.as_deref().unwrap_or("worker startup failed")
+                )));
+            }
+            if owner != Some(pid) || !matches!(status.as_str(), "starting" | "active") {
+                return Err(AppError::InternalServerError(format!(
+                    "Worker for project {project_id} did not become ready: {}",
+                    error.as_deref().unwrap_or(&status)
+                )));
+            }
+            if status == "active" && child.try_wait()?.is_none() {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        AppError::InternalServerError(format!(
+            "Worker for project {project_id} timed out waiting for watcher readiness"
+        ))
+    })?
 }
 
 /// Claim a foreground worker or validate a managed worker after its parent commits.

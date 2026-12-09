@@ -560,8 +560,8 @@ async fn local_cli_code_search_lifecycle_and_stdio_execution() {
     fixture.cleanup().await;
 }
 
-/// Prove a fresh registry exposes CodeSearch to every bound project without an add command.
-/// Chứng minh registry mới expose CodeSearch cho mọi project bind mà không cần lệnh add.
+/// Verify the current builtin catalog and default CodeSearch exposure without an add command.
+/// Kiểm tra catalog builtin hiện tại và exposure CodeSearch mặc định không cần lệnh add.
 #[tokio::test]
 async fn fresh_registry_code_search_is_default_project_tool() {
     let mut fixture = Fixture::isolated().await;
@@ -572,7 +572,22 @@ async fn fresh_registry_code_search_is_default_project_tool() {
         .await
         .unwrap();
     let seeded = registry_counts(&fixture).await;
-    assert_eq!(seeded, [1, 4, 6, 11, 0, 0]);
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM mcp_tools ORDER BY name")
+        .fetch_all(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        names,
+        [
+            "code_grep",
+            "code_read",
+            "code_search",
+            "skills_discover",
+            "skills_discover_and_load",
+            "skills_load"
+        ]
+    );
+    assert_eq!(seeded, [1, 6, 8, 13, 0, 0]);
     let policies: Vec<(String, Option<u64>, String, String, String)> = sqlx::query_as(
         "SELECT p.scope,p.project_id,p.principal_role,p.capability,p.effect FROM mcp_tool_policies p JOIN mcp_tools t ON t.id=p.tool_id WHERE t.name='code_search'",
     ).fetch_all(&fixture.state.db).await.unwrap();
@@ -637,6 +652,8 @@ async fn fresh_registry_code_search_is_default_project_tool() {
                 .unwrap()
                 .starts_with("sha256:")
         );
+        assert_eq!(results[0]["start_line"], 1);
+        assert_eq!(results[0]["end_line"], 1);
     }
     let global = code_search_exchange(&fixture, None);
     assert!(!tool_names(&global[1]).contains(&"code_search"));
@@ -1684,7 +1701,7 @@ async fn index_rust_file(fixture: &Fixture, project_id: u64, path: &str, source:
 fn run_cli(fixture: &Fixture, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_forgerust"))
         .args(args)
-        .env("DATABASE_URL", &fixture.settings.database.url)
+        .env("FORGERUST_DATABASE_URL", &fixture.settings.database.url)
         .env("AUTH_JWT_SECRET", &fixture.settings.auth.jwt_secret)
         .output()
         .unwrap()
@@ -1699,7 +1716,7 @@ fn spawn_stdio(fixture: &Fixture, project_id: Option<u64>, requests: &[Value]) -
         command.args(["--project-id", &id.to_string()]);
     }
     let mut child = command
-        .env("DATABASE_URL", &fixture.settings.database.url)
+        .env("FORGERUST_DATABASE_URL", &fixture.settings.database.url)
         .env("AUTH_JWT_SECRET", &fixture.settings.auth.jwt_secret)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

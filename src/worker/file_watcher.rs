@@ -77,6 +77,7 @@ impl SourceWatcher {
                 }) else {
                     continue;
                 };
+                refresh_cache_for_event(context, event_type, &path).await?;
                 if parsers.supports(&path)
                     && !context
                         .file_service
@@ -103,6 +104,65 @@ impl SourceWatcher {
             "Source watcher channel closed".into(),
         ))
     }
+}
+
+/// Refresh or evict one cached project path without preloading uncached files.
+/// Cập nhật hoặc evict path cache của project mà không preload file chưa cache.
+async fn refresh_cache_for_event(
+    context: &WorkerContext,
+    event_type: &str,
+    path: &str,
+) -> Result<(), AppError> {
+    let key = crate::modules::tools::code_read::CodeCacheKey {
+        project_id: context.project_id,
+        normalized_relative_path: path.to_owned(),
+    };
+    if event_type == "delete" || event_type == "rename" {
+        context.code_cache.remove(&key);
+        return Ok(());
+    }
+    if context.code_cache.get(&key).is_none() {
+        return Ok(());
+    }
+    let fingerprint = match context
+        .file_service
+        .file_fingerprint(context.project_id, path)
+        .await
+    {
+        Ok(fingerprint) => fingerprint,
+        Err(_) => {
+            context.code_cache.remove(&key);
+            return Ok(());
+        }
+    };
+    let bytes = match context
+        .file_service
+        .read_file_bounded(
+            context.project_id,
+            path,
+            crate::modules::tools::code_read::MAX_FULL_FILE_BYTES,
+        )
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            context.code_cache.remove(&key);
+            return Ok(());
+        }
+    };
+    if context
+        .code_cache
+        .insert_with_fingerprint(key, bytes, fingerprint)
+        .is_err()
+    {
+        context
+            .code_cache
+            .remove(&crate::modules::tools::code_read::CodeCacheKey {
+                project_id: context.project_id,
+                normalized_relative_path: path.to_owned(),
+            });
+    }
+    Ok(())
 }
 
 /// Attach context to a filesystem notification error.

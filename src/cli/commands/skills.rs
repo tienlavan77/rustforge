@@ -5,7 +5,7 @@ use std::io::{self, Read};
 
 use crate::{
     cli::command::SkillsCommand,
-    config::Settings,
+    config::ControlPlaneSettings,
     infrastructure::database::{migration::run_migrations, pool::create_pool},
     modules::skills::{
         ingest::{SkillIngestRequest, SkillIngestSource, ingest},
@@ -18,7 +18,7 @@ use crate::{
 /// Execute a skill CLI command through the shared scanner/ingest boundary.
 /// Thực thi command skill qua boundary scanner/ingest dùng chung.
 pub async fn execute(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database).await?;
     run_migrations(&pool).await?;
     match command {

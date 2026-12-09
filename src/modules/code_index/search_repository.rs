@@ -20,6 +20,8 @@ pub struct SearchRow {
     pub symbol_summary: Option<String>,
     pub signature: Option<String>,
     pub content_sha256: Option<String>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
 }
 
 /// One graph relation joined with current file/symbol evidence.
@@ -242,8 +244,21 @@ pub async fn fetch_rows(
     path_prefix: Option<&str>,
     kind: Option<&str>,
 ) -> Result<(Vec<SearchRow>, Option<(u64, String)>), CodeIndexError> {
-    let rows = sqlx::query_as::<_, SearchRow>("SELECT f.path,f.language,f.summary AS file_summary,f.sha256,f.index_version,s.symbol_key,s.name,s.kind,s.summary AS symbol_summary,s.signature,s.content_sha256 FROM code_index_files f LEFT JOIN code_index_symbols s ON s.project_id=f.project_id AND s.file_id=f.id WHERE f.project_id=? AND (? IS NULL OR f.language=?) AND (? IS NULL OR f.path LIKE ?) AND (? IS NULL OR s.kind=?)")
-        .bind(project_id).bind(language).bind(language).bind(path_prefix).bind(path_prefix.map(|p| format!("{}%", p))).bind(kind).bind(kind)
+    let rows = sqlx::query_as::<_, SearchRow>("SELECT f.path,f.language,f.summary AS file_summary,f.sha256,f.index_version,s.symbol_key,s.name,s.kind,s.summary AS symbol_summary,s.signature,s.content_sha256,s.start_line,s.end_line FROM code_index_files f LEFT JOIN code_index_symbols s ON s.project_id=f.project_id AND s.file_id=f.id WHERE f.project_id=? AND (? IS NULL OR f.language=?) AND (? IS NULL OR f.path=? OR f.path LIKE ?) AND (? IS NULL OR s.kind=?)")
+        .bind(project_id)
+        .bind(language)
+        .bind(language)
+        .bind(path_prefix)
+        .bind(path_prefix)
+        .bind(path_prefix.map(|p| {
+            if p.is_empty() || p.ends_with('/') {
+                format!("{p}%")
+            } else {
+                format!("{p}/%")
+            }
+        }))
+        .bind(kind)
+        .bind(kind)
         .fetch_all(pool).await.map_err(|e| CodeIndexError::Database(e.to_string()))?;
     let metadata = sqlx::query_as::<_, (u64, String)>(
         "SELECT index_version,status FROM code_index_metadata WHERE project_id=?",

@@ -109,11 +109,12 @@ pub async fn load_project(
         })
 }
 
-/// Resolve an optional global root from approved application configuration.
-/// Resolve global root tùy chọn từ cấu hình ứng dụng được phê duyệt.
+/// Resolve the global root from prefixed environment or trusted ForgeRust config.
+/// Resolve root global từ environment có prefix hoặc config ForgeRust tin cậy.
 pub fn configured_global_root() -> Result<PathBuf, SkillSourceError> {
-    let value =
-        std::env::var("FORGERUST_GLOBAL_SKILLS_ROOT").map_err(|_| SkillSourceError::Unavailable)?;
+    let value = crate::config::control_plane::configured_global_skills_root()
+        .map_err(|_| SkillSourceError::Unavailable)?
+        .ok_or(SkillSourceError::Unavailable)?;
     let root = std::fs::canonicalize(value).map_err(|_| SkillSourceError::Unavailable)?;
     if !root.is_dir() {
         return Err(SkillSourceError::Unavailable);

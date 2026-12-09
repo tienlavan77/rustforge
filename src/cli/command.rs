@@ -85,6 +85,24 @@ pub enum CliCommand {
 /// Các command quản trị MCP persistent dùng chung semantics với HTTP.
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
+    /// Run the bounded local code-read daemon owning one authoritative cache.
+    /// Chạy daemon code-read cục bộ bounded sở hữu một cache authoritative.
+    Daemon {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long, default_value = ".forgerust/tmp/code-read.sock")]
+        socket: String,
+    },
+    /// Send one bounded code request to the local cache daemon.
+    /// Gửi một request code bounded tới daemon cache cục bộ.
+    Bridge {
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long, default_value = ".forgerust/tmp/code-read.sock")]
+        socket: String,
+        #[arg(long)]
+        request: String,
+    },
     /// Inspect or operate the server tool catalog through the trusted control plane.
     /// Xem hoặc thao tác catalog tool qua control plane đáng tin cậy.
     Tools {
@@ -540,13 +558,13 @@ pub enum ExcludeCommand {
     /// Liệt kê các path đang bị loại trừ.
     List {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
     },
     /// Add an excluded path pattern.
     /// Thêm pattern path loại trừ.
     Add {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
         #[arg(long)]
         path: String,
     },
@@ -554,7 +572,7 @@ pub enum ExcludeCommand {
     /// Xóa pattern path loại trừ.
     Remove {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
         #[arg(long)]
         path: String,
     },
@@ -562,7 +580,7 @@ pub enum ExcludeCommand {
     /// Xóa toàn bộ path loại trừ sau khi xác nhận rõ ràng.
     Clear {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
         #[arg(long)]
         yes: bool,
     },
@@ -576,13 +594,13 @@ pub enum ExcerptCommand {
     /// Liệt kê các pattern excerpt đã cấu hình.
     List {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
     },
     /// Add an excerpt pattern.
     /// Thêm một pattern excerpt.
     Add {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
         #[arg(long)]
         pattern: String,
     },
@@ -590,7 +608,7 @@ pub enum ExcerptCommand {
     /// Xóa một pattern excerpt.
     Remove {
         #[arg(long = "project-id")]
-        project_id: u64,
+        project_id: Option<u64>,
         #[arg(long)]
         pattern: String,
     },

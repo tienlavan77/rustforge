@@ -1,7 +1,16 @@
 //! Data structures returned by the shared filesystem service.
 //! Các cấu trúc dữ liệu được trả về bởi filesystem service dùng chung.
 
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
+
+/// A canonical project-root search scope resolved by FileService.
+/// Phạm vi tìm kiếm canonical trong project được FileService phân giải.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchScope {
+    pub project_root: PathBuf,
+    pub target_path: PathBuf,
+    pub normalized_prefix: Option<String>,
+}
 
 /// A file's content together with its relative path and SHA-256 checksum.
 /// Nội dung file cùng relative path và checksum SHA-256.
@@ -27,6 +36,14 @@ pub struct FileWriteResult {
 pub struct FileMetadata {
     pub path: String,
     pub is_directory: bool,
+    pub size: u64,
+    pub modified_at: Option<SystemTime>,
+}
+
+/// Project-scoped file metadata used for cache freshness checks.
+/// Metadata file theo project dùng để kiểm tra cache còn mới.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFingerprint {
     pub size: u64,
     pub modified_at: Option<SystemTime>,
 }

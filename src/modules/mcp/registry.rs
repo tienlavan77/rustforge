@@ -20,6 +20,8 @@ pub enum ToolCapability {
     SkillSearch,
     SkillContentRead,
     CodeSearch,
+    CodeRead,
+    CodeGrep,
 }
 
 /// Lifecycle status controlling whether a tool can receive invocations.
@@ -42,6 +44,8 @@ pub enum ToolHandler {
     SkillsLoad,
     SkillsDiscoverAndLoad,
     CodeSearch,
+    CodeRead,
+    CodeGrep,
 }
 
 /// Resolve only handlers compiled into the trusted ForgeRust binary.
@@ -52,6 +56,8 @@ pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
         "skills_load" => Some(ToolHandler::SkillsLoad),
         "skills_discover_and_load" => Some(ToolHandler::SkillsDiscoverAndLoad),
         "code_search" => Some(ToolHandler::CodeSearch),
+        "code_read" => Some(ToolHandler::CodeRead),
+        "code_grep" => Some(ToolHandler::CodeGrep),
         _ => None,
     }
 }
@@ -64,6 +70,8 @@ pub fn handler_key(handler: ToolHandler) -> &'static str {
         ToolHandler::SkillsLoad => "skills_load",
         ToolHandler::SkillsDiscoverAndLoad => "skills_discover_and_load",
         ToolHandler::CodeSearch => "code_search",
+        ToolHandler::CodeRead => "code_read",
+        ToolHandler::CodeGrep => "code_grep",
     }
 }
 

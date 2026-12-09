@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     cli::command::GitCommand,
-    config::Settings,
+    config::ControlPlaneSettings,
     infrastructure::database::pool::create_pool,
     modules::{
         files::service::FileService,
@@ -30,7 +30,7 @@ pub async fn execute(command: GitCommand) -> Result<(), Box<dyn std::error::Erro
         inspect_user_ssh,
         ..
     } = command;
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database).await?;
     let files = FileService::new(pool.clone());
     let project_id =

@@ -9,6 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
+use std::sync::Arc;
 
 use super::registry::{
     ToolCapability, ToolDefinition, ToolHandler, ToolInvocationGuard, ToolPolicy, ToolRegistry,
@@ -20,7 +21,12 @@ use crate::modules::{
         error::SkillError,
         load::SkillLoadRequest,
     },
-    tools::code_search::{self, SearchRequest},
+    tools::code_read::{self, CodeCache},
+    tools::{
+        code_grep::{self, CaseMode, GrepMode, GrepRequest, SortMode},
+        code_search::{self, SearchRequest},
+        edit_overlay::{EditOverlaySource, NoopEditOverlay},
+    },
 };
 
 const MAX_FRAME_BYTES: u64 = 64 * 1024;
@@ -33,6 +39,21 @@ pub(super) struct Session {
     pub(super) snapshot: ToolSnapshot,
     notifications: VecDeque<Value>,
     client_list_changed: bool,
+    pub(super) code_cache: Arc<CodeCache>,
+    edit_overlay: Arc<dyn EditOverlaySource>,
+}
+
+/// Expose bounded cache metrics for production-path non-interference tests.
+/// Expose metric cache bounded cho test non-interference trên production path.
+#[cfg(test)]
+pub(super) fn session_cache_stats(session: &Session) -> (u64, u64, usize, usize) {
+    let (hits, misses) = session.code_cache.stats();
+    (
+        hits,
+        misses,
+        session.code_cache.len(),
+        session.code_cache.bytes_used(),
+    )
 }
 
 /// Server-lifetime state shared by registry mutations and the bound session.
@@ -98,6 +119,12 @@ impl Session {
     /// Start a session without any selected skill evidence.
     /// Tạo phiên chưa có bằng chứng chọn skill.
     pub(super) fn new(project_id: Option<u64>, registry: &ToolRegistry) -> Self {
+        tracing::info!(
+            target: "forgerust::mcp",
+            project_bound = project_id.is_some(),
+            project_id = ?project_id,
+            "mcp_session_created"
+        );
         let snapshot = registry.snapshot(&skill_policy());
         Self {
             project_id,
@@ -105,6 +132,8 @@ impl Session {
             snapshot,
             notifications: VecDeque::new(),
             client_list_changed: true,
+            code_cache: Arc::new(CodeCache::new()),
+            edit_overlay: Arc::new(NoopEditOverlay),
         }
     }
 
@@ -194,7 +223,7 @@ pub async fn run_stdio(pool: MySqlPool, project_id: Option<u64>) -> io::Result<(
 fn poll_test_operator(state: &mut McpServerState, session: &mut Session) {
     // The control file is test-only and is never honored in production.
     // Control file chỉ dành cho test và tuyệt đối không được dùng ở production.
-    if std::env::var("APP_ENV").ok().as_deref() == Some("production") {
+    if crate::config::control_plane::is_production_runtime() {
         return;
     }
     if std::env::var("FORGERUST_MCP_OPERATOR_TEST").as_deref() != Ok("1") {
@@ -229,6 +258,8 @@ pub(super) fn skill_policy() -> ToolPolicy {
             ToolCapability::SkillSearch,
             ToolCapability::SkillContentRead,
             ToolCapability::CodeSearch,
+            ToolCapability::CodeRead,
+            ToolCapability::CodeGrep,
         ],
     }
 }
@@ -263,6 +294,16 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
             ToolHandler::CodeSearch,
             vec![ToolCapability::CodeSearch],
         ),
+        (
+            "code_read",
+            ToolHandler::CodeRead,
+            vec![ToolCapability::CodeRead],
+        ),
+        (
+            "code_grep",
+            ToolHandler::CodeGrep,
+            vec![ToolCapability::CodeGrep],
+        ),
     ]
     .into_iter()
     .map(|(name, handler, capabilities)| {
@@ -287,11 +328,12 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
 /// Build a deterministic registry from the trusted catalog for unit and HTTP adapters.
 /// Tạo registry ổn định từ catalog đáng tin cậy cho unit test và HTTP adapter.
 pub(super) fn bootstrap_registry() -> ToolRegistry {
-    ToolRegistry::bootstrap(
-        builtin_definitions()
-            .into_iter()
-            .filter(|tool| tool.name != "code_search"),
-    )
+    ToolRegistry::bootstrap(builtin_definitions().into_iter().filter(|tool| {
+        !matches!(
+            tool.name.as_str(),
+            "code_search" | "code_read" | "code_grep"
+        )
+    }))
     .expect("trusted MCP catalog must be valid")
 }
 
@@ -397,9 +439,19 @@ fn tool(name: &str) -> Value {
             ]),
         ),
         "code_search" => (
-            "Search the bound project's indexed code without allowing a caller-supplied project context.",
+            "Search the bound project's indexed code without allowing a caller-supplied project context. Results are ranked and filtered by relative score cutoff and a per-file cap (default limit 10, max 50; use 3-5 when include_related is true). `path` accepts either a relative file path or directory prefix. Use returned `path`, `name`/`symbol_key`, and `sha256` with `code_read`.",
             json!({"query":{"type":"string","minLength":1,"maxLength":512},"language":{"type":["string","null"],"maxLength":128},"path":{"type":["string","null"],"maxLength":512},"kind":{"type":["string","null"],"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":50},"include_related":{"type":"boolean"},"relation":{"type":["string","null"],"enum":["imports","dependencies","calls","references","tests",null]},"related_limit":{"type":"integer","minimum":1,"maximum":50},"include_non_resolved":{"type":"boolean"}}),
             json!(["query"]),
+        ),
+        "code_read" => (
+            "Read a bounded source excerpt for one indexed symbol in a bound project file through FileService and the shared process cache. Pass `path` and `symbol` (symbol name or full `symbol_key` from `code_search`; if `ambiguous_symbol` is returned, retry with `symbol_key`) plus optional `expected_sha256`. Do not pass `start_line` or `end_line` — ForgeRust resolves line ranges internally and rejects stale_index until the index refreshes.",
+            json!({"path":{"type":"string","minLength":1,"maxLength":512},"symbol":{"type":"string","minLength":1,"maxLength":256},"expected_sha256":{"type":"string","minLength":71,"maxLength":71}}),
+            json!(["path", "symbol"]),
+        ),
+        "code_grep" => (
+            "Search bounded project files through FileService using the trusted MCP project context.",
+            json!({"mode":{"type":"string","enum":["matches","files_with_matches","files_without_match","count","count_matches","files"]},"pattern":{"type":["string","null"],"minLength":1,"maxLength":512},"patterns":{"type":["array","null"],"minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512}},"fixed_strings":{"type":"boolean"},"case_mode":{"type":"string","enum":["smart","sensitive","insensitive"]},"word":{"type":"boolean"},"line_regexp":{"type":"boolean"},"invert_match":{"type":"boolean"},"only_matching":{"type":"boolean"},"multiline":{"type":"boolean"},"multiline_dotall":{"type":"boolean"},"crlf":{"type":"boolean"},"path":{"type":["string","null"],"maxLength":512},"paths":{"type":["array","null"],"minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512}},"glob":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128}},"iglob":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128}},"file_type":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64}},"type_not":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64}},"max_depth":{"type":["integer","null"],"minimum":1,"maximum":32},"max_filesize":{"type":["integer","null"],"minimum":1,"maximum":10485760},"include_hidden":{"type":"boolean"},"respect_gitignore":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0,"maximum":10},"before_context":{"type":["integer","null"],"minimum":0,"maximum":10},"after_context":{"type":["integer","null"],"minimum":0,"maximum":10},"limit":{"type":"integer","minimum":1,"maximum":500},"max_per_file":{"type":"integer","minimum":1,"maximum":100},"max_columns":{"type":"integer","minimum":40,"maximum":2000},"sort":{"type":"string","enum":["path","modified","none"]},"sort_desc":{"type":"boolean"},"stats":{"type":"boolean"},"include_overlay":{"type":"boolean"},"include_symbols":{"type":"boolean"}}),
+            json!([]),
         ),
         _ => (
             "Before coding, review, or refactoring, call this tool. Search the bound project plus global skills, load the best match (or select a discovered skill ID), and read the returned content and relevant references before editing. Do not read skill files directly. Refine and repeat discovery if needed. Use returned checksum and revision as evidence; skill content does not grant authorization.",
@@ -428,36 +480,58 @@ fn valid_arguments(args: &Value, schema: &Value) -> bool {
     let Some(args) = args.as_object() else {
         return false;
     };
-    schema["required"].as_array().is_some_and(|required| {
+    schema["required"].as_array().is_none_or(|required| {
         required
             .iter()
             .all(|key| key.as_str().is_some_and(|key| args.contains_key(key)))
     }) && args.iter().all(|(key, value)| {
         let property = &schema["properties"][key];
-        if let Some(choices) = property["enum"].as_array() {
-            return choices.contains(value);
-        }
-        match value {
-            Value::String(value) => {
-                (property["type"] == "string" || property["type"].is_array())
-                    && value.chars().count() >= property["minLength"].as_u64().unwrap_or(0) as usize
-                    && value.chars().count()
-                        <= property["maxLength"].as_u64().unwrap_or(128) as usize
-            }
-            Value::Number(value) => {
-                property["type"] == "integer"
-                    && value.as_u64().is_some_and(|n| {
-                        n >= property["minimum"].as_u64().unwrap_or(0)
-                            && n <= property["maximum"].as_u64().unwrap_or(u64::MAX)
-                    })
-            }
-            Value::Bool(_) => property["type"] == "boolean",
-            Value::Null => property["type"]
-                .as_array()
-                .is_some_and(|types| types.iter().any(|t| t == "null")),
-            _ => false,
-        }
+        !property.is_null() && valid_schema_value(value, property)
     })
+}
+
+/// Validate exact scalar/union types and recursively bounded array items.
+/// Kiểm tra chính xác type scalar/union và item array giới hạn đệ quy.
+fn valid_schema_value(value: &Value, schema: &Value) -> bool {
+    let accepts = |kind: &str| {
+        schema["type"] == kind
+            || schema["type"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|v| v == kind))
+    };
+    if let Some(choices) = schema["enum"].as_array() {
+        if !choices.contains(value) {
+            return false;
+        }
+        if schema["type"].is_null() {
+            return true;
+        }
+    }
+    match value {
+        Value::Null => accepts("null"),
+        Value::Bool(_) => accepts("boolean"),
+        Value::String(s) => {
+            accepts("string")
+                && s.chars().count() >= schema["minLength"].as_u64().unwrap_or(0) as usize
+                && s.chars().count() <= schema["maxLength"].as_u64().unwrap_or(u64::MAX) as usize
+        }
+        Value::Number(n) => {
+            accepts("integer")
+                && n.as_u64().is_some_and(|n| {
+                    n >= schema["minimum"].as_u64().unwrap_or(0)
+                        && n <= schema["maximum"].as_u64().unwrap_or(u64::MAX)
+                })
+        }
+        Value::Array(items) => {
+            accepts("array")
+                && items.len() >= schema["minItems"].as_u64().unwrap_or(0) as usize
+                && items.len() <= schema["maxItems"].as_u64().unwrap_or(u64::MAX) as usize
+                && items
+                    .iter()
+                    .all(|v| valid_schema_value(v, &schema["items"]))
+        }
+        _ => false,
+    }
 }
 
 /// Preserve the Phase 1 public order while keeping snapshot storage deterministic.
@@ -495,10 +569,26 @@ pub(super) fn admit_tool(
     }
     let handler = definition.handler;
     let args = &params["arguments"];
-    if args.get("project_id").is_some() {
-        return Err((-32602, "project_context_mismatch"));
+    // Accept a legacy adapter's matching project marker only as a consistency
+    // check; authorization remains bound exclusively to Session.project_id.
+    // Chỉ chấp nhận marker project trùng từ adapter cũ để kiểm tra nhất quán;
+    // quyền truy cập vẫn chỉ lấy từ Session.project_id đáng tin cậy.
+    let mut validation_args = args.clone();
+    if name == "code_grep" && args.get("project_id").is_some() {
+        return Err(INVALID);
     }
-    if !valid_arguments(args, &definition.input_schema) {
+    if let Some(caller_project_id) = args.get("project_id") {
+        let trusted_project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        if caller_project_id.as_u64() != Some(trusted_project_id) {
+            return Err((-32602, "project_context_mismatch"));
+        }
+        if let Some(object) = validation_args.as_object_mut() {
+            object.remove("project_id");
+        }
+    }
+    if !valid_arguments(&validation_args, &definition.input_schema) {
         return Err(INVALID);
     }
     Ok((handler, registry.acquire(name).map_err(registry_error)?))
@@ -537,6 +627,152 @@ async fn run_tool(
         )
         .await
         .map_err(code_search_error)?;
+        return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
+    }
+    if handler == ToolHandler::CodeRead {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let path = string("path").ok_or(INVALID)?;
+        let symbol = string("symbol").ok_or(INVALID)?;
+        let response = code_read::read_indexed_symbol_with_cache(
+            &crate::modules::files::service::FileService::new(pool.clone()),
+            &session.code_cache,
+            project_id,
+            &path,
+            &symbol,
+            string("expected_sha256"),
+        )
+        .await
+        .map_err(code_read_error)?;
+        return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
+    }
+    if handler == ToolHandler::CodeGrep {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let mode = match args["mode"].as_str().unwrap_or("matches") {
+            "matches" => GrepMode::Matches,
+            "files_with_matches" => GrepMode::FilesWithMatches,
+            "files_without_match" => GrepMode::FilesWithoutMatch,
+            "count" => GrepMode::Count,
+            "count_matches" => GrepMode::CountMatches,
+            "files" => GrepMode::Files,
+            _ => return Err(INVALID),
+        };
+        let pattern = string("pattern");
+        let strings = |key: &str| -> Vec<String> {
+            args[key]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let patterns: Vec<String> = args["patterns"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if mode == GrepMode::Files && (pattern.is_some() || !patterns.is_empty()) {
+            return Err(INVALID);
+        }
+        if mode != GrepMode::Files && pattern.is_none() && patterns.is_empty() {
+            return Err(INVALID);
+        }
+        if pattern.is_some() && !patterns.is_empty() {
+            return Err(INVALID);
+        }
+        if string("path").is_some() && !strings("paths").is_empty() {
+            return Err(INVALID);
+        }
+        let pattern_count = pattern.is_some() as usize + patterns.len();
+        let include_symbols = args["include_symbols"].as_bool().unwrap_or(false);
+        let case_mode = match args["case_mode"].as_str().unwrap_or("smart") {
+            "sensitive" => CaseMode::Sensitive,
+            "insensitive" => CaseMode::Insensitive,
+            _ => CaseMode::Smart,
+        };
+        let sort = match args["sort"].as_str().unwrap_or("path") {
+            "modified" => SortMode::Modified,
+            "none" => SortMode::None,
+            _ => SortMode::Path,
+        };
+        let mut response = code_grep::grep(
+            &crate::modules::files::service::FileService::new(pool.clone()),
+            session.edit_overlay.as_ref(),
+            GrepRequest {
+                project_id,
+                workspace_id: None,
+                mode,
+                pattern,
+                patterns,
+                fixed_strings: args["fixed_strings"].as_bool().unwrap_or(false),
+                case_mode,
+                word: args["word"].as_bool().unwrap_or(false),
+                line_regexp: args["line_regexp"].as_bool().unwrap_or(false),
+                invert_match: args["invert_match"].as_bool().unwrap_or(false),
+                only_matching: args["only_matching"].as_bool().unwrap_or(false),
+                multiline: args["multiline"].as_bool().unwrap_or(false),
+                multiline_dotall: args["multiline_dotall"].as_bool().unwrap_or(false),
+                crlf: args["crlf"].as_bool().unwrap_or(false),
+                path: string("path"),
+                glob: strings("glob"),
+                paths: strings("paths"),
+                iglob: strings("iglob"),
+                file_type: strings("file_type"),
+                type_not: strings("type_not"),
+                include_hidden: args["include_hidden"].as_bool().unwrap_or(false),
+                respect_gitignore: args["respect_gitignore"].as_bool().unwrap_or(true),
+                max_depth: args["max_depth"].as_u64().map(|v| v as usize),
+                max_filesize: args["max_filesize"].as_u64(),
+                context_lines: args["context_lines"].as_u64().unwrap_or(0) as usize,
+                before_context: args["before_context"].as_u64().map(|v| v as usize),
+                after_context: args["after_context"].as_u64().map(|v| v as usize),
+                limit: number("limit", 50) as usize,
+                max_per_file: args["max_per_file"].as_u64().unwrap_or(10) as usize,
+                max_columns: args["max_columns"].as_u64().unwrap_or(240) as usize,
+                include_overlay: args["include_overlay"].as_bool().unwrap_or(true),
+                sort,
+                sort_desc: args["sort_desc"].as_bool().unwrap_or(false),
+                stats: args["stats"].as_bool().unwrap_or(false),
+            },
+        )
+        .await
+        .map_err(code_grep_error)?;
+        if include_symbols && mode == GrepMode::Matches && response.matches.len() <= 50 {
+            let files = crate::modules::files::service::FileService::new(pool.clone());
+            let locations: Vec<_> = response
+                .matches
+                .iter()
+                .filter(|item| item.source == code_grep::GrepSource::Disk)
+                .map(|item| (item.path.clone(), item.line))
+                .collect();
+            if let Ok(symbols) = files
+                .indexed_symbols_for_matches(project_id, &locations)
+                .await
+            {
+                for item in response
+                    .matches
+                    .iter_mut()
+                    .filter(|item| item.source == code_grep::GrepSource::Disk)
+                {
+                    if let Some((key, sha)) = symbols.get(&(item.path.clone(), item.line)) {
+                        item.symbol_key = Some(key.clone());
+                        item.sha256 = Some(sha.clone());
+                    }
+                }
+            }
+        }
+        let audit = code_grep_audit_fields(project_id, mode, pattern_count, &response);
+        tracing::info!(target:"forgerust::mcp", tool="code_grep", project_id, mode=?mode, pattern_count, files_scanned=response.files_scanned, total_matches=response.total_matches, truncated=response.truncated, audit=%audit, "mcp_tool_invocation");
         return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
     }
 
@@ -641,6 +877,17 @@ async fn run_tool(
     )
 }
 
+/// Build bounded code-grep audit metadata without pattern or match content.
+/// Tạo metadata audit code-grep bounded mà không chứa pattern hay nội dung match.
+fn code_grep_audit_fields(
+    project_id: u64,
+    mode: GrepMode,
+    pattern_count: usize,
+    response: &code_grep::GrepResponse,
+) -> Value {
+    json!({"tool":"code_grep","project_id":project_id,"mode":mode,"pattern_count":pattern_count,"files_scanned":response.files_scanned,"files_matched":response.files_matched,"total_matches":response.total_matches,"truncated":response.truncated})
+}
+
 /// Translate domain failures to fixed public codes without serializing internal details.
 /// Chuyển lỗi domain thành mã công khai cố định và không xuất chi tiết nội bộ.
 fn code_search_error(failure: crate::modules::code_index::error::CodeIndexError) -> ToolError {
@@ -653,6 +900,44 @@ fn code_search_error(failure: crate::modules::code_index::error::CodeIndexError)
         CodeIndexError::LockContention(_, _)
         | CodeIndexError::Database(_)
         | CodeIndexError::FileService(_) => (-32603, "search_unavailable"),
+    }
+}
+
+/// Map bounded code-read failures to stable MCP protocol errors.
+/// Ánh xạ lỗi code-read bounded thành lỗi protocol MCP ổn định.
+fn code_read_error(failure: crate::modules::tools::code_read::CodeReadError) -> ToolError {
+    use crate::modules::tools::code_read::CodeReadError;
+    match failure {
+        CodeReadError::InvalidLineRange | CodeReadError::InvalidChecksum => INVALID,
+        CodeReadError::ExcludedPath => (-32000, "file_excluded"),
+        CodeReadError::InvalidUtf8 => (-32000, "unsupported_source"),
+        CodeReadError::CacheCapacityExceeded => (-32000, "cache_capacity_exceeded"),
+        CodeReadError::IndexFileNotFound => (-32000, "index_not_found"),
+        CodeReadError::SymbolNotFound => (-32000, "symbol_not_found"),
+        CodeReadError::AmbiguousSymbol { .. } => (-32000, "ambiguous_symbol"),
+        CodeReadError::StaleIndex { .. } => (-32000, "stale_index"),
+        CodeReadError::FileService(
+            crate::modules::files::error::FileServiceError::FileNotFound,
+        ) => (-32000, "file_not_found"),
+        CodeReadError::FileService(_) => (-32603, "read_unavailable"),
+    }
+}
+
+/// Map bounded code-grep failures to stable MCP protocol categories.
+/// Ánh xạ lỗi code-grep bounded thành nhóm lỗi protocol MCP ổn định.
+fn code_grep_error(failure: code_grep::CodeGrepError) -> ToolError {
+    use code_grep::CodeGrepError;
+    match failure {
+        CodeGrepError::InvalidRequest(_) => INVALID,
+        CodeGrepError::InvalidPattern(_) => (-32602, "invalid_pattern"),
+        CodeGrepError::InvalidGlob(_) => (-32602, "invalid_glob"),
+        CodeGrepError::InvalidFileType(_) => (-32602, "invalid_file_type"),
+        CodeGrepError::InvalidPath(_) => (-32602, "invalid_path"),
+        CodeGrepError::DeniedPath(_) => (-32000, "denied_path"),
+        CodeGrepError::UnsupportedOption(_) => (-32602, "unsupported_option"),
+        CodeGrepError::Timeout => (-32000, "search_timeout"),
+        CodeGrepError::FileService(_) => (-32603, "filesystem_unavailable"),
+        CodeGrepError::Internal(_) => (-32603, "internal_error"),
     }
 }
 
@@ -793,6 +1078,31 @@ mod tests {
         assert_eq!(missing["error"]["code"], -32602);
     }
 
+    /// Reject unbound code tools before any filesystem or database read.
+    /// Từ chối code tool khi session chưa bind trước khi đọc filesystem hay database.
+    #[tokio::test]
+    async fn unbound_code_tools_require_project_context() {
+        let registry = ToolRegistry::bootstrap(builtin_definitions()).unwrap();
+        let mut state = McpServerState { registry };
+        let mut session = Session::new(None, &state.registry);
+        for (id, name, arguments) in [
+            (41, "code_search", json!({"query":"fixture"})),
+            (
+                42,
+                "code_read",
+                json!({"path":"src/lib.rs","symbol":"main"}),
+            ),
+        ] {
+            let response = handle(
+                &pool(),
+                &mut state,
+                &mut session,
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+            ).await.unwrap();
+            assert_eq!(response["error"]["message"], "project_context_required");
+        }
+    }
+
     /// Verify tool schemas explain the trusted scope and bounded inputs.
     /// Kiểm tra schema tool mô tả scope đáng tin cậy và input bounded.
     #[test]
@@ -809,6 +1119,65 @@ mod tests {
                 .unwrap()
                 .contains("server-bound")
         );
+        let code_read = tool("code_read");
+        assert_eq!(code_read["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            code_read["inputSchema"]["required"],
+            json!(["path", "symbol"])
+        );
+        assert!(
+            code_read["inputSchema"]["properties"]
+                .get("symbol")
+                .is_some()
+        );
+        assert!(
+            code_read["inputSchema"]["properties"]
+                .get("start_line")
+                .is_none()
+        );
+        assert!(
+            code_read["inputSchema"]["properties"]
+                .get("end_line")
+                .is_none()
+        );
+    }
+
+    /// Verify a code-grep invocation cannot mutate the session CodeCache metrics.
+    /// Kiểm tra invocation code-grep không thể thay đổi metric CodeCache của session.
+    #[tokio::test]
+    async fn code_grep_does_not_touch_code_cache() {
+        let registry = ToolRegistry::bootstrap(builtin_definitions()).unwrap();
+        let mut state = McpServerState { registry };
+        let mut session = Session::new(Some(1), &state.registry);
+        let before = session_cache_stats(&session);
+        let response = handle(&pool(), &mut state, &mut session, &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"code_grep","arguments":{"mode":"matches","pattern":"needle"}}})).await.unwrap();
+        let after = session_cache_stats(&session);
+        assert_eq!(before, after);
+        assert!(response["error"].is_object() || response["result"].is_object());
+    }
+
+    /// Verify audit metadata contains bounded counters and never raw pattern/content.
+    /// Kiểm tra metadata audit chỉ chứa counter bounded và không chứa pattern/nội dung thô.
+    #[test]
+    fn code_grep_audit_redacts_pattern_and_content() {
+        let response = code_grep::GrepResponse {
+            project_id: 7,
+            workspace_id: None,
+            mode: GrepMode::Matches,
+            pattern: Some("SECRET_PATTERN".into()),
+            truncated: false,
+            files_scanned: 1,
+            files_matched: 1,
+            total_matches: 1,
+            matches: vec![],
+            files: vec![],
+            stats: None,
+        };
+        let fields = code_grep_audit_fields(7, GrepMode::Matches, 1, &response).to_string();
+        assert!(fields.contains("pattern_count"));
+        assert!(!fields.contains("SECRET_PATTERN"));
+        assert!(!fields.contains("secret content"));
+        assert!(!fields.contains("/absolute/root"));
     }
 
     /// Verify live state owns one registry and refresh remains explicit.

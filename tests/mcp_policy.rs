@@ -31,6 +31,22 @@ async fn policy_denies_unknown_capability_and_context_override() {
         .await;
     assert_eq!(
         override_result.1["error"]["message"],
+        "project_context_required"
+    );
+    let root = support::test_tmp_root("mcp-policy-context");
+    let project = fixture.project(&root).await;
+    let bound = http.open(&token, Some(project)).await;
+    http.init(&token, &bound).await;
+    let override_result = http
+        .tool(
+            &token,
+            &bound,
+            "skills_discover",
+            json!({"query":"x","project_id":project+1}),
+        )
+        .await;
+    assert_eq!(
+        override_result.1["error"]["message"],
         "project_context_mismatch"
     );
     fixture.cleanup().await;

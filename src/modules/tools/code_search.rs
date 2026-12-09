@@ -14,6 +14,18 @@ pub const MAX_QUERY_CHARS: usize = 512;
 /// Số seed result hoặc related edge tối đa trong một request.
 pub const MAX_SEARCH_LIMIT: u32 = 50;
 
+/// Maximum results kept from a single file so one large file cannot crowd out others.
+/// Số kết quả tối đa giữ lại từ một file để một file lớn không lấn át file khác.
+const MAX_RESULTS_PER_FILE: usize = 3;
+
+/// Minimum top score required before applying relative score cutoff.
+/// Điểm top 1 tối thiểu trước khi áp dụng ngưỡng cắt điểm tương đối.
+const RELATIVE_CUTOFF_MIN_TOP_SCORE: i64 = 80;
+
+/// Minimum score ratio (in percent) relative to top 1 when relative cutoff applies.
+/// Tỷ lệ điểm tối thiểu (tính theo %) so với top 1 khi áp dụng ngưỡng cắt tương đối.
+const RELATIVE_CUTOFF_PERCENT: i64 = 40;
+
 /// Search request accepted by CLI and future HTTP adapters.
 /// Request tìm kiếm dùng chung cho CLI và adapter HTTP sau này.
 #[derive(Debug, Clone)]
@@ -70,6 +82,8 @@ pub struct SearchResult {
     pub index_version: u64,
     pub status: SearchResultStatus,
     pub related: Vec<RelatedResult>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
 }
 
 /// Verified graph relation attached to one search seed.
@@ -152,7 +166,7 @@ pub async fn search(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.symbol_key.cmp(&b.symbol_key))
     });
-    results.truncate(request.limit as usize);
+    results = select_relevant_results(results, request.limit as usize);
     if request.include_related {
         for result in &mut results {
             let rows = crate::modules::code_index::search_repository::fetch_related(
@@ -274,9 +288,21 @@ fn validate(request: &SearchRequest) -> Result<(), CodeIndexError> {
 
 /// Normalize Vietnamese/English deterministic search terms and aliases.
 /// Chuẩn hóa terms và alias Việt/Anh theo cách deterministic.
+/// Preserves raw identifier tokens (including snake_case) alongside split parts so exact symbol names rank first.
+/// Giữ token định danh gốc (gồm snake_case) cùng các phần tách để khớp chính xác tên symbol được xếp cao nhất.
 pub fn normalize(query: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let normalized = query.to_lowercase().replace(['_', '-'], " ");
+    let lowered = query.to_lowercase();
+    for raw in lowered.split_whitespace() {
+        let token = raw.trim_matches(|c: char| c == ',' || c == '.' || c == ';');
+        if !token.is_empty()
+            && (token.contains('_') || token.contains('-'))
+            && !out.iter().any(|x| x == token)
+        {
+            out.push(token.into());
+        }
+    }
+    let normalized = lowered.replace(['_', '-'], " ");
     let words: Vec<_> = normalized.split_whitespace().collect();
     let mut i = 0;
     while i < words.len() {
@@ -446,20 +472,45 @@ fn rank(
             SearchResultStatus::Stale
         },
         related: Vec::new(),
+        start_line: row.start_line,
+        end_line: row.end_line,
     })
 }
 
-/// Normalize a relative directory prefix for SQL prefix matching.
-/// Chuẩn hóa prefix thư mục tương đối để match SQL theo tiền tố.
-fn normalize_prefix(prefix: &str) -> String {
-    let p = prefix.trim().trim_matches('/');
-    if p.is_empty() {
-        String::new()
-    } else if p.ends_with('/') {
-        p.to_owned()
+/// Apply relative score cutoff and per-file cap while keeping deterministic order.
+/// Áp dụng ngưỡng cắt điểm tương đối và giới hạn mỗi file mà vẫn giữ thứ tự deterministic.
+fn select_relevant_results(results: Vec<SearchResult>, limit: usize) -> Vec<SearchResult> {
+    let Some(top_score) = results.first().map(|item| item.score) else {
+        return Vec::new();
+    };
+    let min_score = if top_score >= RELATIVE_CUTOFF_MIN_TOP_SCORE {
+        (top_score * RELATIVE_CUTOFF_PERCENT) / 100
     } else {
-        format!("{p}/")
+        1
+    };
+    let mut per_file: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut selected = Vec::with_capacity(limit.min(results.len()));
+    for item in results {
+        if item.score < min_score {
+            break;
+        }
+        let count = per_file.entry(item.path.clone()).or_insert(0);
+        if *count >= MAX_RESULTS_PER_FILE {
+            continue;
+        }
+        *count += 1;
+        selected.push(item);
+        if selected.len() >= limit {
+            break;
+        }
     }
+    selected
+}
+
+/// Normalize a relative file or directory path for exact/prefix SQL matching.
+/// Chuẩn hóa path file hoặc thư mục tương đối để match SQL exact/prefix.
+fn normalize_prefix(prefix: &str) -> String {
+    prefix.trim().trim_matches('/').to_owned()
 }
 
 #[cfg(test)]
@@ -492,5 +543,50 @@ mod tests {
     #[test]
     fn preserves_qualified_symbol() {
         assert!(normalize("AuthService::register").contains(&"authservice::register".into()));
+    }
+
+    /// Verify snake_case identifiers preserve their raw token alongside split parts.
+    /// Kiểm tra tên hàm snake_case giữ token gốc cùng các phần tách.
+    #[test]
+    fn preserves_snake_case_identifier() {
+        let terms = normalize("resolve_project_id");
+        assert!(terms.contains(&"resolve_project_id".into()));
+        assert!(terms.contains(&"resolve".into()));
+        assert!(terms.contains(&"project".into()));
+    }
+
+    /// Verify relative score cutoff drops low-score noise and caps results per file.
+    /// Kiểm tra ngưỡng cắt điểm tương đối loại nhiễu điểm thấp và giới hạn mỗi file.
+    #[test]
+    fn selects_relevant_results_with_cutoff_and_per_file_cap() {
+        let make = |path: &str, name: &str, score: i64| super::SearchResult {
+            path: path.into(),
+            symbol_key: Some(format!("{path}::{name}")),
+            name: Some(name.into()),
+            kind: Some("function".into()),
+            language: Some("rust".into()),
+            score,
+            matched_fields: vec![],
+            sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            index_version: 1,
+            status: super::SearchResultStatus::Current,
+            related: vec![],
+            start_line: Some(1),
+            end_line: Some(2),
+        };
+        let selected = super::select_relevant_results(
+            vec![
+                make("src/a.rs", "f1", 100),
+                make("src/a.rs", "f2", 90),
+                make("src/a.rs", "f3", 80),
+                make("src/a.rs", "f4", 75),
+                make("src/b.rs", "g1", 50),
+                make("src/c.rs", "noise", 30),
+            ],
+            10,
+        );
+        let keys: Vec<_> = selected.iter().filter_map(|r| r.name.as_deref()).collect();
+        assert_eq!(keys, vec!["f1", "f2", "f3", "g1"]);
     }
 }

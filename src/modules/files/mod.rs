@@ -6,4 +6,6 @@ pub mod error;
 pub mod excerpt;
 pub mod model;
 pub mod path_policy;
+pub(crate) mod search;
 pub mod service;
+pub use model::SearchScope;

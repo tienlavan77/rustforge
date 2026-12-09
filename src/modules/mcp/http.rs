@@ -366,6 +366,9 @@ impl Control {
             !tool
                 .capabilities
                 .contains(&super::registry::ToolCapability::CodeSearch)
+                && !tool
+                    .capabilities
+                    .contains(&super::registry::ToolCapability::CodeGrep)
         });
         if let Some(rules) = &self.rules {
             let allowed = policy::allowed(self.registry.definitions(), rules, project);

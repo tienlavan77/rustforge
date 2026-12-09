@@ -1,4 +1,9 @@
-use std::{env, fmt};
+//! HTTP settings from explicit environment aliases and trusted ForgeRust configuration.
+//! Cấu hình HTTP từ alias environment tường minh và cấu hình ForgeRust tin cậy.
+
+use std::fmt;
+
+use super::control_plane::ConfigSource;
 
 use crate::config::Environment;
 
@@ -73,143 +78,58 @@ impl fmt::Display for SettingsError {
 impl std::error::Error for SettingsError {}
 
 impl Settings {
-    /// Đọc cấu hình từ biến môi trường và file .env.
-    /// Load configuration from environment variables and the .env file.
+    /// Load explicit server environment and trusted config without discovering a cwd `.env`.
+    /// Đọc environment server tường minh và config tin cậy, không tự tìm `.env` tại cwd.
     pub fn from_env() -> Result<Self, SettingsError> {
-        // Prefer a .env in the current directory. Installed CLI commands may
-        // run from another project directory, so fall back to the user's
-        // ForgeRust config directory when required settings are absent.
-        let _ = dotenvy::dotenv();
-        if env::var_os("DATABASE_URL").is_none() || env::var_os("AUTH_JWT_SECRET").is_none() {
-            if let Some(home) = env::var_os("HOME") {
-                let config_file = std::path::PathBuf::from(home)
-                    .join(".config")
-                    .join("forgerust")
-                    .join(".env");
-                let _ = dotenvy::from_path(config_file);
-            }
-        }
-
-        let environment_value = env::var("APP_ENV").unwrap_or_else(|_| "development".to_string());
-
-        let environment = Environment::parse(&environment_value).map_err(SettingsError::new)?;
-
-        let host = env::var("APP_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-
-        let port = env::var("APP_PORT")
-            .unwrap_or_else(|_| "3300".to_string())
-            .parse::<u16>()
-            .map_err(|_| SettingsError::new("APP_PORT must be a valid port number.".to_string()))?;
-
+        let source = ConfigSource::load()?;
+        let environment = Environment::parse(
+            &source
+                .value("APP_ENV", true)
+                .unwrap_or_else(|| "development".into()),
+        )
+        .map_err(SettingsError::new)?;
         let default_log_level = match environment {
             Environment::Development => "debug",
             Environment::Production => "info",
             Environment::Test => "warn",
         };
-
-        let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| default_log_level.to_string());
-
-        let database_url = env::var("DATABASE_URL")
-            .map_err(|_| SettingsError::new("DATABASE_URL is required.".to_string()))?;
-
-        let max_connections = env::var("DB_MAX_CONNECTIONS")
-            .unwrap_or_else(|_| "10".to_string())
-            .parse::<u32>()
-            .map_err(|_| {
-                SettingsError::new("DB_MAX_CONNECTIONS must be a positive integer.".to_string())
-            })?;
-
-        let acquire_timeout_secs = env::var("DB_ACQUIRE_TIMEOUT_SECS")
-            .unwrap_or_else(|_| "5".to_string())
-            .parse::<u64>()
-            .map_err(|_| {
-                SettingsError::new(
-                    "DB_ACQUIRE_TIMEOUT_SECS must be a positive integer.".to_string(),
-                )
-            })?;
-
-        let worker_max_connections = env::var("WORKER_DB_MAX_CONNECTIONS")
-            .unwrap_or_else(|_| "2".to_string())
-            .parse::<u32>()
-            .map_err(|_| {
-                SettingsError::new(
-                    "WORKER_DB_MAX_CONNECTIONS must be a positive integer.".to_string(),
-                )
-            })?;
-        let worker_acquire_timeout_secs = env::var("WORKER_DB_ACQUIRE_TIMEOUT_SECS")
-            .unwrap_or_else(|_| "5".to_string())
-            .parse::<u64>()
-            .map_err(|_| {
-                SettingsError::new(
-                    "WORKER_DB_ACQUIRE_TIMEOUT_SECS must be a positive integer.".to_string(),
-                )
-            })?;
-        let max_active_workers = env::var("MAX_ACTIVE_WORKERS")
-            .unwrap_or_else(|_| "20".to_string())
-            .parse::<usize>()
-            .map_err(|_| {
-                SettingsError::new("MAX_ACTIVE_WORKERS must be a positive integer.".to_string())
-            })?;
-
-        // Load JWT configuration.
-        // Đọc cấu hình xác thực JWT.
-        let jwt_secret = env::var("AUTH_JWT_SECRET")
-            .map_err(|_| SettingsError::new("AUTH_JWT_SECRET is required.".to_string()))?;
-
-        let jwt_issuer = env::var("AUTH_JWT_ISSUER").unwrap_or_else(|_| "ForgeRust".to_string());
-
-        let jwt_audience =
-            env::var("AUTH_JWT_AUDIENCE").unwrap_or_else(|_| "ForgeRust API".to_string());
-
-        let access_token_ttl_secs = env::var("AUTH_ACCESS_TOKEN_TTL_SECS")
-            .unwrap_or_else(|_| "900".to_string())
-            .parse::<u64>()
-            .map_err(|_| {
-                SettingsError::new(
-                    "AUTH_ACCESS_TOKEN_TTL_SECS must be a positive integer.".to_string(),
-                )
-            })?;
-        // Load Refresh Token lifetime.
-        // Đọc thời hạn sử dụng của Refresh Token.
-        let refresh_token_ttl_secs = env::var("AUTH_REFRESH_TOKEN_TTL_SECS")
-            .unwrap_or_else(|_| "604800".to_string())
-            .parse::<u64>()
-            .map_err(|_| {
-                SettingsError::new(
-                    "AUTH_REFRESH_TOKEN_TTL_SECS must be a positive integer.".to_string(),
-                )
-            })?;
-
         let settings = Self {
             environment,
-            host,
-            port,
-            log_level,
-            database: DatabaseSettings {
-                url: database_url,
-                max_connections,
-                acquire_timeout_secs,
-            },
+            host: source
+                .value("APP_HOST", true)
+                .unwrap_or_else(|| "0.0.0.0".into()),
+            port: source.positive("APP_PORT", "3300", true)?,
+            log_level: source
+                .value("LOG_LEVEL", true)
+                .unwrap_or_else(|| default_log_level.into()),
+            database: source.database(true)?,
             auth: AuthSettings {
-                jwt_secret,
-                jwt_issuer,
-                jwt_audience,
-                access_token_ttl_secs,
-                refresh_token_ttl_secs,
+                jwt_secret: source.value("AUTH_JWT_SECRET", true).ok_or_else(|| {
+                    SettingsError::new("AUTH_JWT_SECRET is required for the HTTP server".into())
+                })?,
+                jwt_issuer: source
+                    .value("AUTH_JWT_ISSUER", true)
+                    .unwrap_or_else(|| "ForgeRust".into()),
+                jwt_audience: source
+                    .value("AUTH_JWT_AUDIENCE", true)
+                    .unwrap_or_else(|| "ForgeRust API".into()),
+                access_token_ttl_secs: source.positive(
+                    "AUTH_ACCESS_TOKEN_TTL_SECS",
+                    "900",
+                    true,
+                )?,
+                refresh_token_ttl_secs: source.positive(
+                    "AUTH_REFRESH_TOKEN_TTL_SECS",
+                    "604800",
+                    true,
+                )?,
             },
-            worker: WorkerSettings {
-                max_connections: worker_max_connections,
-                acquire_timeout_secs: worker_acquire_timeout_secs,
-                max_active_workers,
-            },
-            global_skills_root: env::var("FORGERUST_GLOBAL_SKILLS_ROOT")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
+            worker: source.worker(true)?,
+            global_skills_root: source
+                .value("GLOBAL_SKILLS_ROOT", false)
                 .map(std::path::PathBuf::from),
         };
-
         settings.validate()?;
-
         Ok(settings)
     }
 

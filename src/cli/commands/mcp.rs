@@ -6,11 +6,47 @@ use crate::{
         ClientArgs, McpClientCommand, McpClientToolsCommand, McpCommand, McpProjectCommand,
         McpProjectToolsCommand, ProjectToolArgs,
     },
-    config::Settings,
+    config::ControlPlaneSettings,
     infrastructure::database::pool::create_pool,
     modules::mcp::server::run_stdio,
     shared::error::AppError,
 };
+
+/// Start the local daemon or send one bridge request without bypassing FileService.
+/// Khởi động daemon cục bộ hoặc gửi request bridge qua FileService.
+pub async fn execute_daemon_bridge(
+    daemon: bool,
+    project_id: u64,
+    socket: String,
+    request: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = ControlPlaneSettings::load()?;
+    let pool = create_pool(&settings.database).await?;
+    let files = crate::modules::files::service::FileService::new(pool.clone());
+    let socket_path = std::path::PathBuf::from(socket);
+    if socket_path.is_absolute()
+        || socket_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "socket must stay within the project and cannot be absolute or escape with '..'".into(),
+        );
+    }
+    if daemon {
+        crate::modules::tools::code_read_daemon::run_daemon(files, project_id, &socket_path)
+            .await?;
+    } else {
+        let body = request.ok_or("--request is required")?;
+        let value: crate::modules::tools::code_read_daemon::BridgeRequest =
+            serde_json::from_str(&body)?;
+        let response =
+            crate::modules::tools::code_read_daemon::request(&socket_path, value).await?;
+        println!("{}", serde_json::to_string(&response)?);
+    }
+    pool.close().await;
+    Ok(())
+}
 
 /// Map local lifecycle errors to AppError with safe retry guidance, preserving HTTP error codes.
 /// Ánh xạ lỗi lifecycle local sang AppError kèm hướng dẫn retry an toàn, giữ nguyên mã lỗi HTTP.
@@ -41,6 +77,14 @@ fn map_local_mcp_error(error: crate::modules::mcp::error::McpAdminError) -> AppE
 /// Phân phối settings client project-local hoặc lệnh MCP admin đã xác thực.
 pub async fn execute_command(command: McpCommand) -> Result<(), Box<dyn std::error::Error>> {
     match command {
+        McpCommand::Daemon { project_id, socket } => {
+            execute_daemon_bridge(true, project_id, socket, None).await
+        }
+        McpCommand::Bridge {
+            project_id,
+            socket,
+            request,
+        } => execute_daemon_bridge(false, project_id, socket, Some(request)).await,
         McpCommand::Client { command } => client_execute(command).await,
         McpCommand::Tools {
             command: crate::cli::command::McpToolsCommand::Handlers { command },
@@ -52,6 +96,7 @@ pub async fn execute_command(command: McpCommand) -> Result<(), Box<dyn std::err
                         "skills_load",
                         "skills_discover_and_load",
                         "code_search",
+                        "code_grep",
                     ];
                     if json {
                         println!(
@@ -79,7 +124,7 @@ async fn local_tools_execute(
     command: crate::cli::command::McpToolsCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::cli::command::McpToolsCommand;
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database).await?;
     crate::infrastructure::database::migration::run_migrations(&pool).await?;
     match command {
@@ -183,7 +228,7 @@ async fn local_tools_execute(
 /// Quản lý exposure project qua các policy MCP scoped theo project hiện có.
 async fn project_execute(command: McpProjectCommand) -> Result<(), Box<dyn std::error::Error>> {
     let McpProjectCommand::Tools { command } = command;
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database).await?;
     match command {
         McpProjectToolsCommand::List { project_id, json } => {
@@ -322,7 +367,7 @@ async fn client_execute(command: McpClientCommand) -> Result<(), Box<dyn std::er
         | McpClientCommand::Remove(args) => args,
         McpClientCommand::Tools { .. } => unreachable!("client tool command is handled above"),
     };
-    let settings = Settings::from_env()?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database).await?;
     let files = crate::modules::files::service::FileService::new(pool.clone());
     let root = args
@@ -702,7 +747,7 @@ pub async fn execute(
     if project_root.is_some() && project_id.is_some() {
         return Err("--project-root and --project-id are mutually exclusive".into());
     }
-    let settings = Settings::from_env().map_err(|_| "MCP configuration is invalid")?;
+    let settings = ControlPlaneSettings::load()?;
     let pool = create_pool(&settings.database)
         .await
         .map_err(|_| "MCP database is unavailable")?;
@@ -746,7 +791,7 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
         return Err("MCP admin CLI requires a loopback address".into());
     }
     let token =
-        std::env::var("FORGERUST_MCP_ADMIN_TOKEN").map_err(|_| "MCP admin token is required")?;
+        crate::config::control_plane::mcp_admin_token()?.ok_or("MCP admin token is required")?;
     if token.is_empty() || token.len() > 8192 {
         return Err("Invalid MCP admin token".into());
     }
@@ -774,7 +819,7 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
         McpAdminCommand::Tools {
             command: McpToolsCommand::Register { manifest, mutation },
         } => {
-            let settings = Settings::from_env().map_err(|_| "MCP configuration is invalid")?;
+            let settings = ControlPlaneSettings::load()?;
             let pool = create_pool(&settings.database)
                 .await
                 .map_err(|_| "MCP database unavailable")?;
@@ -815,7 +860,7 @@ pub async fn admin_execute(command: McpCommand) -> Result<(), Box<dyn std::error
             if !yes {
                 return Err("Confirmation required: pass --yes".into());
             }
-            let settings = Settings::from_env().map_err(|_| "MCP configuration is invalid")?;
+            let settings = ControlPlaneSettings::load()?;
             let pool = create_pool(&settings.database)
                 .await
                 .map_err(|_| "MCP database unavailable")?;

@@ -10,6 +10,7 @@ use axum::{
 use crate::modules::code_index::error::CodeIndexError;
 use crate::modules::files::error::FileServiceError;
 use crate::modules::skills::error::SkillError;
+use crate::modules::tools::code_read::CodeReadError;
 
 use super::{error_code::ErrorCode, error_response::ErrorResponse};
 
@@ -186,6 +187,32 @@ impl From<FileServiceError> for AppError {
     }
 }
 
+/// Convert shared code-read failures into safe application error categories.
+/// Chuyển lỗi code-read dùng chung thành các nhóm lỗi ứng dụng an toàn.
+impl From<CodeReadError> for AppError {
+    /// Preserve path, input, UTF-8, exclusion and FileService semantics.
+    /// Giữ semantics path, input, UTF-8, exclusion và FileService.
+    fn from(error: CodeReadError) -> Self {
+        match error {
+            CodeReadError::FileService(error) => error.into(),
+            CodeReadError::InvalidLineRange | CodeReadError::InvalidChecksum => {
+                Self::BadRequest("Invalid code-read request".into())
+            }
+            CodeReadError::InvalidUtf8 => Self::BadRequest("Unsupported source encoding".into()),
+            CodeReadError::ExcludedPath => Self::Forbidden,
+            CodeReadError::IndexFileNotFound => Self::Conflict("Code index file not found".into()),
+            CodeReadError::SymbolNotFound => Self::NotFound,
+            CodeReadError::AmbiguousSymbol { .. } => {
+                Self::Conflict("Symbol name is ambiguous in file".into())
+            }
+            CodeReadError::StaleIndex { .. } => Self::Conflict("Code index is stale".into()),
+            CodeReadError::CacheCapacityExceeded => {
+                Self::InternalServerError("Code cache capacity exceeded".into())
+            }
+        }
+    }
+}
+
 /// Convert code-index and graph failures into the shared HTTP error model.
 /// Chuyển lỗi code index và graph sang mô hình lỗi HTTP dùng chung.
 impl From<CodeIndexError> for AppError {
@@ -249,5 +276,17 @@ mod tests {
         let error = AppError::InternalServerError("Database password is incorrect".to_string());
 
         assert_eq!(error.public_message(), "An internal server error occurred");
+    }
+
+    /// Verify code-read domain errors use the shared safe application mapping.
+    /// Kiểm tra lỗi domain code-read dùng mapping AppError an toàn dùng chung.
+    #[test]
+    fn test_code_read_error_mapping() {
+        let bad_range =
+            AppError::from(crate::modules::tools::code_read::CodeReadError::InvalidLineRange);
+        assert_eq!(bad_range.status_code(), StatusCode::BAD_REQUEST);
+        let excluded =
+            AppError::from(crate::modules::tools::code_read::CodeReadError::ExcludedPath);
+        assert_eq!(excluded.status_code(), StatusCode::FORBIDDEN);
     }
 }
