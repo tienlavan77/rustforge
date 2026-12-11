@@ -363,9 +363,10 @@ impl Control {
     ) -> std::collections::BTreeMap<String, super::registry::ToolDescriptor> {
         let mut tools = self.registry.snapshot(&server::skill_policy()).tools;
         tools.retain(|_, tool| {
-            !tool
-                .capabilities
-                .contains(&super::registry::ToolCapability::CodeSearch)
+            tool.name != "file_read"
+                && !tool
+                    .capabilities
+                    .contains(&super::registry::ToolCapability::CodeSearch)
                 && !tool
                     .capabilities
                     .contains(&super::registry::ToolCapability::CodeGrep)

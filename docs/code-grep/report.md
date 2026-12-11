@@ -1,8 +1,9 @@
 # Báo cáo triển khai `code_grep`
 
-> Ngày cập nhật: 2026-12-09  
+> Ngày cập nhật: 2026-12-11  
 > Kế hoạch tổng thể: [plan.md](plan.md)  
-> Báo cáo chi tiết Phase 1: [phase-1/report.md](phase-1/report.md)
+> Báo cáo chi tiết Phase 1: [phase-1/report.md](phase-1/report.md)  
+> Báo cáo chi tiết Phase 4: [phase-4/report.md](phase-4/report.md)
 
 ## Trạng thái tổng thể
 
@@ -11,9 +12,9 @@
 | Phase 1 | Security boundary, EditOverlaySource và core engine | **COMPLETED / ACCEPTED** |
 | Phase 2 | Full `rg` parity trong code-grep domain | **COMPLETED / ACCEPTED** |
 | Phase 3 | MCP registration, adapter và symbol handoff | **COMPLETED / ACCEPTED** |
-| Phase 4 | EditCache/EditWorkspace production integration | Chưa triển khai |
+| Phase 4 | EditWorkspace, durable FileService journal, queue/worker/publication và remote CI | **COMPLETED / ACCEPTED** |
 
-**Kết luận hiện tại:** Phase 1, Phase 2 và Phase 3 của `code_grep` đã được nghiệm thu. Core engine, MCP registration/adapter, audit/telemetry và symbol handoff đã đạt acceptance; EditCache/EditWorkspace production vẫn thuộc Phase 4.
+**Kết luận hiện tại:** Phase 1, Phase 2, Phase 3 và Phase 4 của `code_grep` đã được nghiệm thu trong phạm vi đã định nghĩa. Phase 4 đã hoàn tất EditWorkspace production, durable FileService journal/recovery, queue/worker/publication gate và remote CI exact-SHA; test ignored và strict clippy diagnostic vẫn được ghi riêng, không được tính là pass.
 
 ---
 
@@ -182,16 +183,65 @@ Full run dùng schema disposable mới, chạy serial, không kế thừa `FORGE
 
 ---
 
+## Phase 4 — Kết quả nghiệm thu
+
+### Tóm tắt report Phase 4
+
+Phase 4 đã hoàn tất production integration cho EditWorkspace trong phạm vi project-bound trusted session. Implementation giữ staged bytes trong immutable in-memory overlay cho tới durable commit, không đưa staged content vào `CodeCache` hoặc committed `code_search` index. Durable FileService journal bảo vệ multi-file publish/recovery; queue receipt, worker claim, indexing/publication và acknowledgement được giữ thành các mốc riêng.
+
+### Phạm vi đã hoàn tất
+
+- Project-scoped `EditWorkspace` với Modified/Created/Deleted entries, immutable snapshot và generation CAS.
+- Bounded `write_file`, `edit_file`, `delete_file`, `apply_patch`, `edit_diff`, `edit_commit`, `edit_discard` và lifecycle binding.
+- Path normalization, root confinement, hard denylist, quota, checksum/inode evidence và fail-closed conflict handling.
+- Durable FileService journal với Prepared/Publishing/Committed/RolledBack/RecoveryRequired, bounded preimage, fsync/durability marker, restart recovery và retention guard.
+- Multi-file commit qua durable transaction boundary; external revision và unknown bytes không bị overwrite.
+- CodeCache invalidation sau durable commit; durable receipt/queue identity theo project, transaction, path, event và checksum.
+- Worker startup resume, index transaction, reconciliation/publication và per-path acknowledgement; queue completion không bị coi là publication hoặc acknowledgement tự động.
+- `code_grep` overlay precedence và `code_read` staged-symbol fail-closed semantics được giữ nguyên; MCP không nhận caller `project_id`, root, workspace ID hoặc transaction ID override.
+- Search API/benchmark fixtures tạo và dọn project roots qua FileService; lifecycle subprocess truyền JWT configuration qua trusted prefixed environment.
+- Phase 4 remote workflow riêng chạy serial validation, MariaDB service, redacted diagnostics và full all-target gate.
+
+### Validation evidence
+
+| Kiểm tra | Kết quả |
+| --- | --- |
+| `cargo fmt --all --check` | **PASS** |
+| `cargo check --all-targets` | **PASS** |
+| `git diff --check` | **PASS** |
+| `cargo clippy --lib --tests` | **PASS, exit 0**; strict `-D warnings` vẫn có diagnostics repository-wide và không được gọi là PASS |
+| `workspace_transaction` | **9 passed / 0 failed** |
+| Regression targets | **24 passed / 0 failed**: `mcp_cli_tools_local_mutation`, `projects_api`, `search_api`, `search_benchmark` |
+| Phase 4 targeted targets | **48 passed / 0 failed**: `code_grep`, `mcp_stdio`, `edit_workspace`, `worker_watcher`, `search_code` |
+| Full serial all-target | **exit 0**, không failed; `graph_reconciliation::migration_up_down_and_atomic_retry` ignored riêng |
+| Fresh owned-disposable MariaDB | **PASS**, schema tạo/migrate/drop thành công, `schema_drop_exit=0` |
+| Remote Phase 4 workflow | **PASS**, exact SHA `05217372331070819250c64b727f190a0bb1eb71`, run [48700408441](https://github.com/tienlavan77/rustforge/actions/runs/48700408441) |
+
+### Remote CI evidence
+
+Workflow `ForgeRust Phase 4 Edit Workspace and Publication Gate` hoàn tất `success` trên exact validated SHA. Remote job đã xác nhận MariaDB 11.8 readiness, Phase 4 serial gates, bốn regression targets, toàn bộ targeted suites và full all-target command. Failure diagnostics có redaction; run không phát hành credential, JWT, staged bytes hoặc raw sensitive response.
+
+Giới hạn được ghi rõ:
+
+- MariaDB remote dùng service database isolated theo job, không tạo schema thứ hai trong cùng job.
+- Strict clippy `-- -D warnings` nằm ngoài ordinary CI policy và vẫn là diagnostic failure repository-wide.
+- Một test migration vẫn `#[ignore]` vì yêu cầu `R6_ISOLATED_DATABASE_URL`, không tính là pass.
+
+### Trạng thái
+
+**COMPLETED / ACCEPTED — Phase 4** trong phạm vi EditWorkspace production, durable journal/recovery, queue/worker/publication, search integration và remote CI exact-SHA đã được kiểm thử. Các test ignored, strict clippy diagnostic và giới hạn remote database isolation vẫn được ghi riêng, không làm sai lệch acceptance.
+
+---
+
 ## Ranh giới chưa triển khai
 
-### Phase 4 — EditCache production integration
+Các hạng mục ngoài phạm vi nghiệm thu Phase 4 này:
 
-Chưa triển khai:
-
-- `EditCache`/`EditWorkspace` thật;
-- snapshot overlay production theo `(project_id, workspace_id, normalized_relative_path)`;
-- lifecycle modified/created/deleted từ edit session;
-- conflict/base checksum handling trong production edit workflow.
+- `file_read` range/content MCP workstream riêng;
+- mở rộng `code_read` thành range/file reader — MCP vẫn symbol-only;
+- OS-wide atomic multi-file visibility đối với external readers/writers không hợp tác với FileService;
+- strict repository-wide `cargo clippy -- -D warnings` cleanup ngoài ordinary CI policy;
+- các test `#[ignore]` yêu cầu môi trường/secret/database riêng chưa được enable.
 
 ---
 
@@ -210,6 +260,6 @@ Chưa triển khai:
 
 ## Kết luận
 
-`code_grep` đã hoàn tất và nghiệm thu **Phase 1, Phase 2 và Phase 3**. Core engine, security boundary, full `rg`-like contract, MCP integration, audit/telemetry, symbol handoff, production integration và full regression đều đạt trong phạm vi đã định nghĩa.
+`code_grep` đã hoàn tất và nghiệm thu **Phase 1, Phase 2, Phase 3 và Phase 4** trong phạm vi đã định nghĩa. Core engine, security boundary, full `rg`-like contract, MCP integration, audit/telemetry, symbol handoff, EditWorkspace production lifecycle, durable journal/recovery, queue/worker/publication, search integration và remote CI exact-SHA đều đã có evidence acceptance.
 
-Bước tiếp theo hợp lệ là triển khai **Phase 4 — EditCache/EditWorkspace production integration**. Phase 4 phải giữ nguyên các boundary đã nghiệm thu và không đưa staged content vào `CodeCache` hoặc committed `code_search` index.
+Phase 4 vẫn giữ các giới hạn được ghi rõ: test `#[ignore]` không tính là pass, strict repository-wide clippy là diagnostic ngoài ordinary CI policy, và remote MariaDB dùng service database isolated theo job thay vì schema thứ hai trong cùng job. Các giới hạn này không được mô tả sai thành capability đã được chứng minh.

@@ -38,7 +38,24 @@ pub async fn resolve_project_context(
     project_id: Option<u64>,
     pool: &MySqlPool,
 ) -> Result<(u64, FileService), Box<dyn std::error::Error>> {
+    let id = resolve_worker_control_project(project_id, pool).await?;
     let files = FileService::new(pool.clone());
+    let metadata = files.read_project_metadata(id).await?;
+    let value: serde_json::Value = serde_json::from_slice(&metadata.content)?;
+    if value.get("id").and_then(|v| v.as_u64()) != Some(id) {
+        return Err(io::Error::other("Project metadata ID does not match database record").into());
+    }
+    Ok((id, files))
+}
+
+/// Resolve database-scoped worker control without taking the source publication lock.
+/// Resolve điều khiển worker theo database mà không lấy khóa publication source.
+/// Status and stop must remain available while a publisher holds the filesystem gate.
+/// Status và stop phải còn dùng được khi publisher đang giữ gate filesystem.
+pub async fn resolve_worker_control_project(
+    project_id: Option<u64>,
+    pool: &MySqlPool,
+) -> Result<u64, Box<dyn std::error::Error>> {
     let id = if let Some(id) = project_id {
         let exists: Option<u64> = sqlx::query_scalar("SELECT id FROM projects WHERE id=?")
             .bind(id)
@@ -75,12 +92,7 @@ pub async fn resolve_project_context(
             }
         }
     };
-    let metadata = files.read_file(id, ".forgerust/project.json").await?;
-    let value: serde_json::Value = serde_json::from_slice(&metadata.content)?;
-    if value.get("id").and_then(|v| v.as_u64()) != Some(id) {
-        return Err(io::Error::other("Project metadata ID does not match database record").into());
-    }
-    Ok((id, files))
+    Ok(id)
 }
 
 /// Walk upward to the nearest directory containing ForgeRust project metadata.

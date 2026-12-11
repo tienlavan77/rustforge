@@ -150,7 +150,13 @@ async fn execute_worker_lifecycle(
     action: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pool = create_project_cli_pool().await?;
-    let (project_id, _files) = resolve_project_context(project_id, &pool).await?;
+    // Worker status/stop must not depend on the source gate held by that same worker.
+    // Status/stop worker không được phụ thuộc gate source do chính worker đó giữ.
+    let project_id = if matches!(action, "deactivate" | "status") {
+        crate::cli::project_context::resolve_worker_control_project(project_id, &pool).await?
+    } else {
+        resolve_project_context(project_id, &pool).await?.0
+    };
     use crate::modules::projects::worker_manager::{read_status, request_stop, start_detached};
     match action {
         "activate" | "restart" => {
@@ -335,7 +341,7 @@ pub(super) async fn resolve_registered_project(
         }
     };
     let metadata = files
-        .read_file(project_id, METADATA_PATH)
+        .read_project_metadata(project_id)
         .await
         .map_err(|_| "Project metadata is unavailable")?;
     let metadata: ProjectMetadata =

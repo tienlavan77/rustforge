@@ -200,6 +200,7 @@ pub(super) async fn initialize(
                     item.name.as_str(),
                     "code_search"
                         | "code_read"
+                        | "file_read"
                         | "code_grep"
                         | "edit_begin"
                         | "edit_status"
@@ -228,6 +229,7 @@ pub(super) async fn initialize(
                 item.name.as_str(),
                 "code_search"
                     | "code_read"
+                    | "file_read"
                     | "code_grep"
                     | "edit_begin"
                     | "edit_status"
@@ -342,6 +344,7 @@ pub(super) async fn stdio_visible_names(
                         definition.name.as_str(),
                         "code_search"
                             | "code_read"
+                            | "file_read"
                             | "code_grep"
                             | "edit_begin"
                             | "edit_status"
@@ -417,6 +420,7 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                     | ("skills_discover_and_load", "skills_discover_and_load")
                     | ("code_search", "code_search")
                     | ("code_read", "code_read")
+                    | ("file_read", "file_read")
                     | ("code_grep", "code_grep")
                     | ("SkillsDiscover", "skills_discover")
                     | ("SkillsLoad", "skills_load")

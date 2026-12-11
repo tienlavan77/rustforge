@@ -331,6 +331,11 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
             vec![ToolCapability::CodeRead],
         ),
         (
+            "file_read",
+            ToolHandler::FileRead,
+            vec![ToolCapability::CodeRead],
+        ),
+        (
             "code_grep",
             ToolHandler::CodeGrep,
             vec![ToolCapability::CodeGrep],
@@ -409,6 +414,7 @@ pub(super) fn bootstrap_registry() -> ToolRegistry {
             tool.name.as_str(),
             "code_search"
                 | "code_read"
+                | "file_read"
                 | "code_grep"
                 | "edit_begin"
                 | "edit_status"
@@ -534,6 +540,11 @@ fn tool(name: &str) -> Value {
             "Read a bounded source excerpt for one indexed symbol in a bound project file through FileService and the shared process cache. Pass `path` and `symbol` (symbol name or full `symbol_key` from `code_search`; if `ambiguous_symbol` is returned, retry with `symbol_key`) plus optional `expected_sha256`. Do not pass `start_line` or `end_line` — ForgeRust resolves line ranges internally and rejects stale_index until the index refreshes.",
             json!({"path":{"type":"string","minLength":1,"maxLength":512},"symbol":{"type":"string","minLength":1,"maxLength":256},"expected_sha256":{"type":"string","minLength":71,"maxLength":71}}),
             json!(["path", "symbol"]),
+        ),
+        "file_read" => (
+            "Read bounded project-relative file lines through FileService or the active edit overlay, without index or cache evidence.",
+            json!({"path":{"type":"string","minLength":1,"maxLength":1024},"start_line":{"type":"integer","minimum":1,"maximum":4294967295_u64},"end_line":{"type":"integer","minimum":1,"maximum":4294967295_u64},"max_bytes":{"type":"integer","minimum":1,"maximum":65536},"include_line_numbers":{"type":"boolean"}}),
+            json!(["path"]),
         ),
         "code_grep" => (
             "Search bounded project files through FileService using the trusted MCP project context.",
@@ -707,6 +718,7 @@ pub(super) fn admit_tool(
     // quyền truy cập vẫn chỉ lấy từ Session.project_id đáng tin cậy.
     let mut validation_args = args.clone();
     if (name == "code_grep"
+        || name == "file_read"
         || definition
             .capabilities
             .contains(&ToolCapability::EditWorkspace))
@@ -940,6 +952,25 @@ async fn run_tool(
         )
         .await
         .map_err(code_search_error)?;
+        return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
+    }
+    if handler == ToolHandler::FileRead {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let request = serde_json::from_value(args.clone()).map_err(|_| INVALID)?;
+        let response = crate::modules::tools::file_read::read(
+            &crate::modules::files::service::FileService::new(pool.clone()),
+            &session.edit_workspace,
+            project_id,
+            session.workspace_id(),
+            request,
+        )
+        .await
+        .map_err(|failure| (-32000, failure.0))?;
+        tracing::info!(target:"forgerust::mcp", tool="file_read", project_id,
+            bytes_returned=response.bytes_returned, source=response.source, truncated=response.truncated,
+            "mcp_tool_invocation");
         return serde_json::to_value(response).map_err(|_| (-32603, "internal_error"));
     }
     if handler == ToolHandler::CodeRead {

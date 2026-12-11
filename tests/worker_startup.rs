@@ -118,6 +118,33 @@ async fn wait_checksum(pool: &MySqlPool, id: u64, expected: Option<&str>) {
     .expect("worker index checksum deadline");
 }
 
+/// Keep control-plane status and stop available even when project identity cannot be read.
+/// Giữ status và stop control-plane hoạt động ngay cả khi không đọc được identity project.
+#[tokio::test]
+async fn worker_control_does_not_require_source_metadata() {
+    let mut fixture = Fixture::isolated().await;
+    let root = test_tmp_root("worker-control-without-metadata");
+    let id = fixture.project(&root).await;
+    let url = fixture.settings.database.url.clone();
+    for verb in ["worker", "deactivate"] {
+        let output = action(&root, Some(&url), id, verb).await;
+        assert!(
+            output.status.success(),
+            "{verb}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let missing = action(&root, Some(&url), u64::MAX, "worker").await;
+    assert!(!missing.status.success());
+    let activate = action(&root, Some(&url), id, "activate").await;
+    assert!(
+        !activate.status.success(),
+        "activate must still verify identity"
+    );
+    fixture.state.files.remove_project_root(id).await.unwrap();
+    fixture.cleanup().await;
+}
+
 /// Verify activate, watcher updates, duplicate protection, restart and stop from a foreign `.env`.
 /// Kiểm tra activate, watcher cập nhật, chặn trùng, restart và stop khi `.env` thuộc ứng dụng khác.
 #[tokio::test]

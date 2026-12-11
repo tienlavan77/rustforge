@@ -14,10 +14,12 @@ ForgeRust MCP hiện expose các tool sau:
 | `skills_discover_and_load` | Tìm và nạp skill trong một workflow. |
 | `code_search` | Tìm symbol, file và quan hệ trong code index của project. |
 | `code_read` | Đọc source excerpt của symbol qua FileService. |
+| `file_read` | Đọc file theo relative path/range qua FileService hoặc overlay, không cần index. |
+| `code_grep` | Tìm nội dung file qua FileService trong project đã bind. |
 
 Project scope được gắn khi MCP server khởi động. Request không được tự truyền hoặc đổi `project_id`.
 
-`code_grep` hiện là domain tool nội bộ đã có trong Rust nhưng chưa đăng ký vào MCP catalog. Muốn dùng grep nội dung trực tiếp cần adapter MCP/CLI riêng ở phase sau.
+Danh sách trên tập trung vào nhóm skill và đọc/tìm code; catalog thực tế còn có nhóm edit workspace. `file_read` chỉ có ở project-bound stdio, không expose qua HTTP/global. Xem [hướng dẫn file_read](read-file/guide.md) cho request, giới hạn, overlay, checksum và lỗi.
 
 ## 2. Điều kiện trước khi dùng
 
@@ -31,7 +33,7 @@ Project phải có:
 
 - project row trong database;
 - root path tồn tại;
-- code index đã rebuild hoặc watcher đã index source;
+- code index đã rebuild hoặc watcher đã index source khi dùng `code_search`/`code_read`; `file_read` không cần index;
 - MCP client đã được cài project-local.
 
 Cài MCP cho Codex:

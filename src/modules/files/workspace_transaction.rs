@@ -377,6 +377,36 @@ fn rollback(
 }
 
 impl FileService {
+    /// Read only protected project identity without taking the source publication gate.
+    /// Chỉ đọc identity project được bảo vệ mà không lấy gate publication source.
+    /// Edit journals cannot mutate this fixed path; no caller-supplied path is accepted.
+    /// Journal edit không được sửa path cố định này; không nhận path từ caller.
+    pub async fn read_project_metadata(
+        &self,
+        project_id: u64,
+    ) -> Result<super::model::FileContent, FileServiceError> {
+        let root = self.root(project_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let content = Self::project_metadata_at(&root)?;
+            Ok(super::model::FileContent {
+                path: ".forgerust/project.json".into(),
+                checksum: checksum::calculate(&content),
+                content,
+            })
+        })
+        .await
+        .map_err(|e| FileServiceError::Filesystem(io::Error::other(e)))?
+    }
+
+    /// Open fixed metadata through pinned no-follow directories with a bounded read.
+    /// Mở metadata cố định qua directory pin no-follow và đọc có giới hạn.
+    fn project_metadata_at(root: &Path) -> Result<Vec<u8>, FileServiceError> {
+        let root = fs::canonicalize(root)?;
+        let dir = Directory::open(&root)?.child(".forgerust", false)?;
+        dir.confined(&root)?;
+        read_at(&dir, "project.json", 64 * 1024)?.ok_or(FileServiceError::FileNotFound)
+    }
+
     /// Block readers while publication is active or an interrupted journal needs recovery.
     /// Chặn reader khi publish đang chạy hoặc journal gián đoạn cần recovery.
     pub async fn workspace_read_guard(
@@ -691,8 +721,8 @@ impl FileService {
         Ok(pending)
     }
 
-    /// Acknowledge one queue path without replaying source writes; identity and scope are revalidated.
-    /// Xác nhận một path queue mà không ghi lại source; kiểm chứng identity và scope.
+    /// Acknowledge one queue path idempotently; revalidate scope and avoid repeated durable writes.
+    /// Xác nhận path queue idempotent; kiểm chứng scope và tránh lặp ghi bền vững.
     pub async fn acknowledge_workspace_job(
         &self,
         project_id: u64,
@@ -716,12 +746,15 @@ impl FileService {
             .iter_mut()
             .find(|item| item.path == path)
             .ok_or(FileServiceError::RecoveryRequired)?;
+        if item.queued {
+            return Ok(());
+        }
         item.queued = true;
         save(&dir, &receipt)
     }
 
-    /// Persist publication acknowledgement for one path, separately from durable queue delivery.
-    /// Lưu xác nhận publication từng path, tách biệt với giao queue bền vững.
+    /// Persist publication acknowledgement once per path, separately from durable queue delivery.
+    /// Chỉ lưu xác nhận publication một lần mỗi path, tách biệt với giao queue bền vững.
     pub async fn acknowledge_workspace_publication(
         &self,
         project_id: u64,
@@ -745,6 +778,9 @@ impl FileService {
             .ok_or(FileServiceError::RecoveryRequired)?;
         if !item.queued {
             return Err(FileServiceError::RecoveryRequired);
+        }
+        if item.acknowledged {
+            return Ok(());
         }
         item.acknowledged = true;
         save(&dir, &receipt)
@@ -804,6 +840,42 @@ mod tests {
             source(root, "untouched.rs").unwrap().as_deref(),
             Some(b"untouched\n".as_slice())
         );
+    }
+
+    /// Keep protected identity readable under an exclusive source gate without weakening source guards.
+    /// Giữ identity được bảo vệ đọc được khi gate source độc quyền mà không nới guard source.
+    #[tokio::test]
+    async fn project_metadata_remains_readable_during_publication() {
+        let f = fixture();
+        f.write(".forgerust/project.json", b"{\"id\":10}");
+        let (_dir, _lock) = gate(&f.root, true).unwrap();
+        assert!(matches!(
+            FileService::workspace_read_guard_at(&f.root, 10),
+            Err(FileServiceError::WorkspaceBusy)
+        ));
+        assert_eq!(
+            FileService::project_metadata_at(&f.root).unwrap(),
+            b"{\"id\":10}"
+        );
+    }
+
+    /// Reject symlinked or oversized identity even though metadata does not require the source gate.
+    /// Từ chối identity symlink hoặc quá lớn dù metadata không cần gate source.
+    #[tokio::test]
+    async fn project_metadata_preserves_no_follow_and_read_limits() {
+        let f = fixture();
+        f.write(".forgerust/project.json", &vec![b'x'; 64 * 1024 + 1]);
+        assert!(matches!(
+            FileService::project_metadata_at(&f.root),
+            Err(FileServiceError::ReadLimitExceeded)
+        ));
+        let linked = fixture();
+        linked.write(".forgerust/other.json", b"{\"id\":10}");
+        linked.symlink(
+            ".forgerust/project.json",
+            &linked.root.join(".forgerust/other.json"),
+        );
+        assert!(FileService::project_metadata_at(&linked.root).is_err());
     }
 
     /// Exercise mixed multi-file success and verify persisted receipt matches actual published bytes.

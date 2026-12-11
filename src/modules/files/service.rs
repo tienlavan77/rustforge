@@ -230,8 +230,33 @@ impl FileService {
         })
     }
 
-    /// Read a confined file without allocating beyond the caller's byte limit.
-    /// Đọc file trong root mà không cấp phát vượt giới hạn byte của bên gọi.
+    /// Read bounded no-follow source bytes under the journal gate; reject canonical aliases and fingerprint races.
+    /// Đọc source bounded no-follow dưới journal gate; từ chối alias canonical và race fingerprint.
+    pub async fn read_source_snapshot(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FileServiceError> {
+        let _guard = self.workspace_read_guard(project_id).await?;
+        let scope = self
+            .resolve_search_scope(project_id, Some(relative_path))
+            .await?;
+        if scope.normalized_prefix.as_deref() != Some(relative_path) {
+            return Err(FileServiceError::SymlinkOutsideProjectRoot);
+        }
+        let before = self.file_fingerprint(project_id, relative_path).await?;
+        let content = Self::read_search_file(&scope, relative_path, max_bytes)?
+            .ok_or(FileServiceError::ReadLimitExceeded)?;
+        let after = self.file_fingerprint(project_id, relative_path).await?;
+        if before != after {
+            return Err(FileServiceError::WorkspaceBusy);
+        }
+        Ok(content)
+    }
+
+    /// Read a bounded file using the legacy project read contract.
+    /// Đọc file bounded theo contract đọc project hiện hành.
     pub async fn read_file_bounded(
         &self,
         project_id: u64,
