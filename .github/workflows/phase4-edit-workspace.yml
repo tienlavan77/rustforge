@@ -55,6 +55,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+      - name: Install MariaDB client utilities
+        run: sudo apt-get update && sudo apt-get install --yes mariadb-client
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
       - name: Verify MariaDB readiness
