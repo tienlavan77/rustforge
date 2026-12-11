@@ -7,6 +7,8 @@ use std::{fmt, io};
 /// Các lỗi được expose bởi filesystem service dùng chung.
 #[derive(Debug)]
 pub enum FileServiceError {
+    WorkspaceBusy,
+    RecoveryRequired,
     ProjectNotFound,
     ProjectRootMissing,
     InvalidRelativePath(String),
@@ -29,6 +31,8 @@ impl fmt::Display for FileServiceError {
     /// Định dạng lỗi filesystem service cho log và CLI output.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WorkspaceBusy => write!(formatter, "Project files are busy"),
+            Self::RecoveryRequired => write!(formatter, "Project file recovery is required"),
             Self::ProjectNotFound => write!(formatter, "Project not found"),
             Self::ProjectRootMissing => write!(formatter, "Project root is missing"),
             Self::InvalidRelativePath(path) => write!(formatter, "Invalid relative path: {path}"),

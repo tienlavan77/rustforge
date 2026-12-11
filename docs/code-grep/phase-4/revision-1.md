@@ -1,7 +1,7 @@
 # `code_grep` Phase 4 — Revision 1: Production EditCache / EditWorkspace Integration
 
-> Ngày: 2026-12-09  
-> Tài liệu đầu vào: `docs/code-grep/plan.md`, `docs/code-grep/report.md`, `docs/code-grep/phase-3/report.md`, `docs/edit-section-cache/mota.md`  
+> Ngày: 2026-12-09
+> Tài liệu đầu vào: `docs/code-grep/plan.md`, `docs/code-grep/report.md`, `docs/code-grep/phase-3/report.md`, `docs/edit-section-cache/mota.md`
 > Trạng thái: **PLANNED — Phase 1, 2 và 3 đã COMPLETED / ACCEPTED; Phase 4 chưa triển khai**
 
 ---
@@ -42,18 +42,29 @@ Hiện Session vẫn dùng `NoopEditOverlay`; chưa có EditCache/EditWorkspace 
 (project_id, workspace_id, normalized_relative_path)
 ```
 
-2. Cung cấp snapshot nhất quán cho `EditOverlaySource`.
-3. Gắn workspace vào trusted MCP Session khi edit session bắt đầu.
-4. Làm cho `code_grep` và tương lai `code_read` nhìn thấy đúng virtual workspace view:
+2. Cung cấp snapshot nhất quán cho `EditOverlaySource` và thay `NoopEditOverlay` trong MCP `Session` bằng implementation thật.
+3. Gắn workspace vào trusted MCP `Session` (`active_workspace_id` server-owned, bound theo `Session.project_id`).
+4. Cung cấp bộ MCP edit tools (bound stdio only) thao tác **chỉ trên `EditWorkspace`**, chưa chạm disk trước `edit_commit`:
+   - Lifecycle: `edit_begin`, `edit_status`, `edit_diff`, `edit_commit`, `edit_discard`.
+   - Staged mutation: `edit_file`, `write_file`, `delete_file`, `apply_patch`.
+5. Nối đồng bộ 4 công cụ (`code_search`, `code_read`, `code_grep`, `EditWorkspace`) theo đúng ranh giới dữ liệu:
+   - `code_grep`: `EditOverlay > Disk` (không chạm `CodeCache`).
+   - `code_read`: `EditOverlay > CodeCache > FileService` (không ghi staged bytes vào `CodeCache`, không ghép line span cũ của index vào file `Modified`).
+   - `code_search`: chỉ đọc committed DB index, không trộn staged content trước commit.
+6. Implement lifecycle Modified/Created/Deleted, `base_sha256` (cho cả Modified và Deleted) và conflict detection.
+7. Commit atomic qua `FileService` (có rollback/recovery cho multi-file), invalidate `CodeCache` đúng thời điểm, đóng overlay và enqueue worker re-index.
+8. Bổ sung production integration, concurrency, recovery và full acceptance tests cho vòng khép kín `code_search -> code_read -> edit_* -> code_grep -> edit_commit -> worker -> code_search`.
 
-```text
-EditOverlay > CodeCache > FileService
-```
+---
 
-5. Giữ staged content hoàn toàn tách khỏi `CodeCache` và committed `code_search` index.
-6. Implement lifecycle Modified/Created/Deleted, base checksum và conflict detection.
-7. Commit atomic ra disk, invalidate cache đúng thời điểm và dọn overlay an toàn.
-8. Bổ sung production integration, concurrency, recovery và full acceptance tests.
+## 2.1. Ma trận nối 4 công cụ (`code_search`, `code_read`, `code_grep`, `EditWorkspace`)
+
+| Công cụ | Trước `edit_commit` (khi workspace `Active`) | Sau `edit_discard` | Ngay sau `edit_commit` (disk xong) | Sau khi worker index xong |
+| --- | --- | --- | --- | --- |
+| `EditWorkspace` (`edit_*`, `apply_patch`) | Mutate overlay trong RAM; giữ `base_sha256` gốc của disk và cập nhật `staged_sha256`; disk không đổi | Đóng/xóa overlay; disk không đổi | Ghi atomic qua `FileService`, invalidate `CodeCache`, đóng overlay, enqueue worker | Đã đóng (`Committed`) |
+| `code_grep` | `include_overlay=true`: thấy `Modified`/`Created` (`source="edit_overlay"`, `dirty=true`, không gắn committed `symbol_key`), ẩn `Deleted`; `include_overlay=false`: thấy disk. Không chạm `CodeCache` | Thấy bản đĩa gốc | Thấy ngay bản đĩa mới | Thấy bản đĩa mới + `include_symbols=true` gắn được `symbol_key` mới |
+| `code_read` | File không nằm trong overlay: đọc `CodeCache > FileService` bình thường. File `Deleted`: fail closed (`file_not_found`). File `Modified`/`Created`: đọc từ `EditOverlay` (không ghi vào `CodeCache`, `dirty=true`); ở nhánh symbol (`read_indexed_symbol_with_cache`) **không** lấy line range cũ của committed index cắt nhầm file đang dirty — phải resolve span từ staged bytes hoặc trả lỗi rõ (`staged_file_unindexed`) theo contract | Quay lại `CodeCache > FileService` bản đĩa gốc | `CodeCache` đã invalidate → đọc bản đĩa mới, không trả cache cũ | `indexed_checksum` khớp disk mới → đọc symbol mới bình thường qua `CodeCache` |
+| `code_search` | Chỉ đọc committed DB index; tuyệt đối không thấy file/symbol đang staged | Không đổi | Vẫn giữ committed index cũ cho đến khi worker commit transaction; không claim state mới trước lúc đó | Thấy symbol/relation/checksum mới sau khi worker hoàn tất |
 
 ---
 
@@ -191,25 +202,56 @@ Test concurrent stage/snapshot/grep/read:
 
 ---
 
-## 7. MCP Session binding
+## 7. MCP Session binding và bộ MCP Edit Tools
 
-- Khi trusted edit session bắt đầu, bind `(project_id, workspace_id)` vào Session.
-- Khi session kết thúc/abort/expire, clear binding đúng project.
-- `code_grep` lấy workspace từ Session, không tin workspace caller truyền tùy ý.
-- Nếu MCP schema cần `workspace_id`, chỉ cho phép server-validated identifier và không cho override bound workspace.
+### 7.1. Session binding
+
+- Khi trusted edit session bắt đầu (`edit_begin`), bind `(project_id, active_workspace_id)` vào server-side `Session` (1 active workspace / session).
+- Khi session kết thúc/`edit_commit`/`edit_discard`/expire, clear binding đúng project.
+- `code_grep`, `code_read` và toàn bộ `edit_*` / `apply_patch` lấy `(project_id, workspace_id)` trực tiếp từ `Session`, không tin `project_id` hay `workspace_id` caller truyền tùy ý (`additionalProperties: false`).
+- Tất cả `edit_*` / `apply_patch` chỉ expose trên **bound stdio** (loại khỏi HTTP/unbound giống `code_search`, `code_read`, `code_grep`).
 - Session reconnect phải áp dụng policy rõ: reattach authorized workspace hoặc fail closed.
 - Tool list/descriptor không tiết lộ workspace khác project.
-- Audit ghi workspace identifier đã được redaction policy chấp nhận, không log staged bytes/checksum nhạy cảm.
+- Audit ghi workspace identifier đã được redaction policy chấp nhận, không log staged bytes/patch/checksum nhạy cảm.
 
-Bổ sung E2E:
+### 7.2. Bộ MCP Edit Tools (chỉ mutate `EditWorkspace`, không ghi disk trước `edit_commit`)
+
+#### Lifecycle tools
+
+- `edit_begin`: tạo workspace mới gắn vào `Session` (`state = Active`, opaque `workspace_id`, TTL). Nếu session đã có active workspace thì trả lỗi rõ (`workspace_already_active`), không âm thầm ghi đè.
+- `edit_status`: trả metadata bounded của active workspace (trạng thái, số file `Modified`/`Created`/`Deleted`, tổng bytes, version, danh sách path chuẩn hóa + `staged_sha256` theo policy).
+- `edit_diff`: sinh unified diff bounded giữa base disk và staged overlay (cho toàn bộ workspace hoặc 1 `path` chỉ định) để agent tự kiểm tra trước khi commit.
+- `edit_commit`: thực thi pre-commit validation → atomic write qua `FileService` → invalidate `CodeCache` → đóng workspace → enqueue worker re-index.
+- `edit_discard`: hủy active workspace, xóa toàn bộ overlay trong RAM, giải phóng binding trên `Session`; disk, `CodeCache` và `code_search` index không đổi.
+
+#### Staged mutation tools
+
+- `edit_file`: sửa cục bộ trong 1 file (`path`, `old_string`, `new_string`, `replace_all: bool`, optional `expected_sha256`).
+  - Lần sửa đầu trên file disk: đọc qua `FileService`, ghi nhận `base_sha256`, lưu `Modified` với `staged_sha256` mới.
+  - Các lần sửa tiếp theo trong cùng workspace: áp dụng chồng lên `staged` content hiện tại nhưng **giữ nguyên `base_sha256` gốc của disk**.
+  - Kiểm tra `old_string` phải khớp duy nhất khi `replace_all == false`; nếu không khớp hoặc mơ hồ thì fail closed.
+- `write_file`: tạo file mới (`Created`) hoặc ghi đè toàn bộ nội dung file hiện có (`Modified`, giữ `base_sha256` gốc; optional `expected_sha256`).
+- `delete_file`: đánh dấu `Deleted` cho file hiện có (lưu `base_sha256` gốc để check conflict khi commit; optional `expected_sha256`). Nếu xóa 1 file vừa `Created` trong cùng workspace thì gỡ entry khỏi overlay.
+- `apply_patch`: áp dụng patch nhiều file / nhiều hunk trong 1 lệnh (hỗ trợ Modify / Create / Delete) theo kiểu atomic trên workspace — nếu 1 hunk lỗi (context mismatch, path denied, vượt quota) thì **không apply nửa vời** vào workspace.
+
+Mọi mutation tool đều phải đi qua hard denylist, path normalization, quota (max file size / max files / total workspace bytes) và binary/UTF-8 guard trước khi ghi vào overlay.
+
+### 7.3. E2E vòng khép kín 4 công cụ
 
 ```text
-begin edit session
-  -> stage Modified/Created/Deleted
-  -> MCP code_grep(include_overlay=true)
-  -> MCP code_read overlay path/symbol contract
-  -> abort hoặc commit
-  -> verify view transition
+MCP code_search
+  -> MCP code_read(path, symbol, expected_sha256)
+  -> MCP edit_begin
+  -> MCP edit_file / write_file / delete_file / apply_patch
+  -> MCP code_grep(include_overlay=true)   // thấy Modified/Created, ẩn Deleted, không chạm CodeCache
+  -> MCP code_grep(include_overlay=false)  // vẫn thấy disk gốc
+  -> MCP code_read                         // overlay > CodeCache > FileService, staged không vào CodeCache
+  -> MCP code_search                       // vẫn chỉ thấy committed index, không rò staged
+  -> MCP edit_diff / edit_status
+  -> MCP edit_discard (nhánh 1: disk/cache/index không đổi)
+  -> hoặc MCP edit_commit (nhánh 2: atomic disk -> invalidate CodeCache -> đóng overlay -> enqueue worker)
+  -> MCP code_grep & code_read thấy disk mới ngay lập tức
+  -> sau worker commit: MCP code_search thấy symbol/checksum mới
 ```
 
 ---
@@ -382,16 +424,18 @@ Phase 4 chỉ **COMPLETED / ACCEPTED** khi:
 
 1. Workspace identity/project isolation và authorization pass.
 2. Modified/Created/Deleted lifecycle pass với immutable snapshot.
-3. `code_grep` overlay view đúng trước commit và disk view đúng sau abort/commit.
-4. `code_read` precedence overlay > CodeCache > FileService pass; staged bytes không vào CodeCache.
-5. Base checksum conflict và Created/Delete race fail closed.
-6. Commit atomic/recovery/idempotency pass.
-7. CodeCache invalidation chỉ xảy ra sau disk commit thành công.
-8. Index/worker publication ordering không claim stale state là current.
-9. Quota/TTL/cleanup/restart recovery pass.
-10. Audit không leak content/secrets/unauthorized identity.
-11. Phase 1–3 regression và full all-target exit `0`; ignored tests tách riêng.
-12. Report Phase 4 đọc/tóm tắt report trước khi append evidence mới.
+3. Bộ MCP edit tools (`edit_begin`, `edit_status`, `edit_diff`, `edit_file`, `write_file`, `delete_file`, `apply_patch`, `edit_commit`, `edit_discard`) hoạt động chỉ trên overlay, bound stdio only, và giữ atomic khi `apply_patch` lỗi.
+4. `code_grep` overlay view đúng trước commit và disk view đúng sau abort/commit (không chạm `CodeCache`).
+5. `code_read` precedence `EditOverlay > CodeCache > FileService` pass; staged bytes không vào `CodeCache`, và không cắt nhầm line span index cũ trên file dirty.
+6. `code_search` chỉ thấy committed index trước commit và thấy revision mới chỉ sau worker commit.
+7. Base checksum conflict (cả Modified và Deleted) và Created/Delete race fail closed.
+8. Commit atomic/recovery/idempotency pass qua `FileService`.
+9. CodeCache invalidation chỉ xảy ra sau disk commit thành công.
+10. Index/worker publication ordering không claim stale state là current.
+11. Quota/TTL/cleanup/restart recovery pass.
+12. Audit không leak content/patch/secrets/unauthorized identity.
+13. Phase 1–3 regression và full all-target exit `0`; ignored tests tách riêng.
+14. Report Phase 4 đọc/tóm tắt report trước khi append evidence mới.
 
 Nếu thiếu commit recovery, cache invalidation, conflict evidence hoặc full acceptance, giữ trạng thái **PARTIAL**.
 

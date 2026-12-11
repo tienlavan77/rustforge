@@ -227,7 +227,12 @@ async fn production_grep_applies_overlay_states() -> TestResult {
                         staged_sha256: "staged".into(),
                     },
                 ),
-                ("src/deleted.rs".into(), StagedEntry::Deleted),
+                (
+                    "src/deleted.rs".into(),
+                    StagedEntry::Deleted {
+                        base_sha256: "sha256:test".into(),
+                    },
+                ),
             ]),
         },
         observed_workspace: Arc::clone(&observed),
@@ -382,7 +387,12 @@ async fn production_grep_equal_mtime_matrix_is_deterministic() -> TestResult {
                         staged_sha256: "new".into(),
                     },
                 ),
-                ("src/deleted.rs".into(), StagedEntry::Deleted),
+                (
+                    "src/deleted.rs".into(),
+                    StagedEntry::Deleted {
+                        base_sha256: "sha256:test".into(),
+                    },
+                ),
             ]),
         },
         observed_workspace: Arc::new(Mutex::new(None)),
@@ -505,7 +515,7 @@ async fn production_grep_phase_two_matrix() -> TestResult {
 
     let overlay = MockOverlay {
         snapshot: OverlaySnapshot {
-            workspace_id: Some("matrix".into()),
+            workspace_id: Some("workspace-test".into()),
             entries: HashMap::from([
                 (
                     "src/a.rs".into(),
@@ -522,7 +532,12 @@ async fn production_grep_phase_two_matrix() -> TestResult {
                         staged_sha256: "new".into(),
                     },
                 ),
-                ("src/b.rs".into(), StagedEntry::Deleted),
+                (
+                    "src/b.rs".into(),
+                    StagedEntry::Deleted {
+                        base_sha256: "sha256:test".into(),
+                    },
+                ),
             ]),
         },
         observed_workspace: Arc::new(Mutex::new(None)),
@@ -625,7 +640,7 @@ async fn production_grep_filter_policy_matrix() -> TestResult {
 
     let overlay = MockOverlay {
         snapshot: OverlaySnapshot {
-            workspace_id: Some("filter-matrix".into()),
+            workspace_id: Some("workspace-test".into()),
             entries: HashMap::from([
                 (
                     "nested/created.rs".into(),
@@ -687,7 +702,7 @@ async fn production_grep_revision_twelve_matrix() -> TestResult {
 
     let overlay = MockOverlay {
         snapshot: OverlaySnapshot {
-            workspace_id: Some("r12".into()),
+            workspace_id: Some("workspace-test".into()),
             entries: HashMap::from([
                 (
                     "src/created.rs".into(),
@@ -779,7 +794,12 @@ async fn production_grep_multiline_overlay_mode_matrix() -> TestResult {
                         staged_sha256: "new".into(),
                     },
                 ),
-                ("deleted.rs".into(), StagedEntry::Deleted),
+                (
+                    "deleted.rs".into(),
+                    StagedEntry::Deleted {
+                        base_sha256: "sha256:test".into(),
+                    },
+                ),
             ]),
         },
         observed_workspace: Arc::new(Mutex::new(None)),

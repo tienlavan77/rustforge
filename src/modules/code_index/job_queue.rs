@@ -19,8 +19,8 @@ impl IndexJobQueue {
         Self { pool }
     }
 
-    /// Enqueue a file event for the fixed project scope.
-    /// Đưa event file vào queue theo project scope cố định.
+    /// Append a durable file obligation; never coalesce over processing or newer revisions.
+    /// Thêm nghĩa vụ file bền vững; không gộp đè revision đang processing hoặc mới hơn.
     pub async fn enqueue(
         &self,
         scope: CodeIndexScope,
@@ -33,16 +33,8 @@ impl IndexJobQueue {
                 "job path and event type are required".to_string(),
             ));
         }
-        let existing: Option<u64> = sqlx::query_scalar("SELECT id FROM code_index_jobs WHERE project_id=? AND path=? AND status IN ('pending','processing') ORDER BY id DESC LIMIT 1")
-            .bind(scope.project_id()).bind(path).fetch_optional(&self.pool).await
-            .map_err(|error| CodeIndexError::Database(error.to_string()))?;
-        if let Some(id) = existing {
-            sqlx::query("UPDATE code_index_jobs SET event_type=?, source_checksum=?, error_message=NULL WHERE id=? AND project_id=? AND status='pending'")
-                .bind(event_type).bind(source_checksum).bind(id).bind(scope.project_id())
-                .execute(&self.pool).await
-                .map_err(|error| CodeIndexError::Database(error.to_string()))?;
-            return Ok(id);
-        }
+        // Append-only obligations cannot be overwritten by a claim, retry or late watcher event.
+        // Nghĩa vụ append-only không bị claim, retry hoặc event watcher trễ ghi đè.
         let result = sqlx::query("INSERT INTO code_index_jobs (project_id, path, event_type, source_checksum) VALUES (?, ?, ?, ?)")
             .bind(scope.project_id())
             .bind(path)
@@ -52,6 +44,42 @@ impl IndexJobQueue {
             .await
             .map_err(|error| CodeIndexError::Database(error.to_string()))?;
         Ok(result.last_insert_id())
+    }
+
+    /// Persist an immutable receipt obligation exactly once, including retries after a crash.
+    /// Lưu nghĩa vụ receipt bất biến đúng một lần, kể cả retry sau crash.
+    pub async fn enqueue_receipt(
+        &self,
+        scope: CodeIndexScope,
+        path: &str,
+        event_type: &str,
+        source_checksum: Option<&str>,
+        request_key: &str,
+    ) -> Result<u64, CodeIndexError> {
+        if path.is_empty() || request_key.is_empty() || request_key.len() > 100 {
+            return Err(CodeIndexError::InvalidSource(
+                "invalid receipt obligation".into(),
+            ));
+        }
+        let result = sqlx::query("INSERT INTO code_index_jobs (project_id,path,event_type,source_checksum,request_key) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)")
+            .bind(scope.project_id()).bind(path).bind(event_type).bind(source_checksum).bind(request_key)
+            .execute(&self.pool).await.map_err(|error| CodeIndexError::Database(error.to_string()))?;
+        let id = result.last_insert_id();
+        let saved: (String, String, Option<String>) = sqlx::query_as("SELECT path,event_type,source_checksum FROM code_index_jobs WHERE id=? AND project_id=?")
+            .bind(id).bind(scope.project_id()).fetch_one(&self.pool).await
+            .map_err(|error| CodeIndexError::Database(error.to_string()))?;
+        if saved
+            != (
+                path.to_owned(),
+                event_type.to_owned(),
+                source_checksum.map(str::to_owned),
+            )
+        {
+            return Err(CodeIndexError::InvalidSource(
+                "receipt identity conflict".into(),
+            ));
+        }
+        Ok(id)
     }
 
     /// Claim the next pending or interrupted job for this project.

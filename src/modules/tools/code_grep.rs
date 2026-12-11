@@ -246,6 +246,9 @@ pub async fn grep(
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = Arc::clone(&cancel);
     let execution = async {
+        let read_guard = file_service
+            .workspace_read_guard(request.project_id)
+            .await?;
         let scope = file_service
             .resolve_search_scope(request.project_id, request.path.as_deref())
             .await?;
@@ -254,9 +257,20 @@ pub async fn grep(
         } else {
             OverlaySnapshot::default()
         };
-        tokio::task::spawn_blocking(move || grep_in_root(scope, snapshot, request, task_cancel))
-            .await
-            .map_err(|error| CodeGrepError::Internal(error.to_string()))?
+        if request.include_overlay
+            && request.workspace_id.is_some()
+            && snapshot.workspace_id != request.workspace_id
+        {
+            return Err(CodeGrepError::InvalidRequest(
+                "workspace binding is invalid".into(),
+            ));
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = read_guard;
+            grep_in_root(scope, snapshot, request, task_cancel)
+        })
+        .await
+        .map_err(|error| CodeGrepError::Internal(error.to_string()))?
     };
     finish_before_deadline(
         cancel.clone(),
@@ -560,10 +574,10 @@ fn grep_in_root(
             // File staged đứng sau đĩa bằng key tổng hợp ổn định, sau đó theo path.
             if entries
                 .get(&path)
-                .is_some_and(|entry| !matches!(entry, StagedEntry::Deleted))
+                .is_some_and(|entry| !matches!(entry, StagedEntry::Deleted { .. }))
             {
                 keyed.push((true, std::time::UNIX_EPOCH, path));
-            } else if !matches!(entries.get(&path), Some(StagedEntry::Deleted)) {
+            } else if !matches!(entries.get(&path), Some(StagedEntry::Deleted { .. })) {
                 keyed.push((false, FileService::search_modified(&scope, &path)?, path));
             }
         }
@@ -577,7 +591,7 @@ fn grep_in_root(
     for path in paths {
         check_cancel(&cancel)?;
         let entry = entries.get(&path);
-        if matches!(entry, Some(StagedEntry::Deleted)) {
+        if matches!(entry, Some(StagedEntry::Deleted { .. })) {
             continue;
         }
         let staged = match entry {
@@ -1468,7 +1482,12 @@ mod tests {
                 staged_sha256: "staged".into(),
             },
         );
-        entries.insert("src/deleted.rs".into(), StagedEntry::Deleted);
+        entries.insert(
+            "src/deleted.rs".into(),
+            StagedEntry::Deleted {
+                base_sha256: "sha256:test".into(),
+            },
+        );
         let snapshot = OverlaySnapshot {
             workspace_id: Some("ws".into()),
             entries,
@@ -1667,7 +1686,12 @@ mod tests {
             workspace_id: Some("test-workspace".into()),
             entries: HashMap::from([
                 ("nested/new.rs".into(), created(b"needle\n")),
-                ("deleted.rs".into(), StagedEntry::Deleted),
+                (
+                    "deleted.rs".into(),
+                    StagedEntry::Deleted {
+                        base_sha256: "sha256:test".into(),
+                    },
+                ),
             ]),
         };
         for mode in [

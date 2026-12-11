@@ -140,6 +140,10 @@ pub async fn search(
     request: SearchRequest,
 ) -> Result<SearchResponse, CodeIndexError> {
     validate(&request)?;
+    let _read_guard = crate::modules::files::service::FileService::new(pool.clone())
+        .workspace_read_guard(request.project_id)
+        .await
+        .map_err(|error| CodeIndexError::FileService(error.to_string()))?;
     let terms = normalize(&request.query);
     let (rows, published) = crate::modules::code_index::search_repository::fetch_rows(
         pool,

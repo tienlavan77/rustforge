@@ -9,3 +9,5 @@ pub mod path_policy;
 pub(crate) mod search;
 pub mod service;
 pub use model::SearchScope;
+
+pub mod workspace_transaction;

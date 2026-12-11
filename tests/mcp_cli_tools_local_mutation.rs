@@ -579,15 +579,24 @@ async fn fresh_registry_code_search_is_default_project_tool() {
     assert_eq!(
         names,
         [
+            "apply_patch",
             "code_grep",
             "code_read",
             "code_search",
+            "delete_file",
+            "edit_begin",
+            "edit_commit",
+            "edit_diff",
+            "edit_discard",
+            "edit_file",
+            "edit_status",
             "skills_discover",
             "skills_discover_and_load",
-            "skills_load"
+            "skills_load",
+            "write_file"
         ]
     );
-    assert_eq!(seeded, [1, 6, 8, 13, 0, 0]);
+    assert_eq!(seeded, [1, 15, 17, 22, 0, 0]);
     let policies: Vec<(String, Option<u64>, String, String, String)> = sqlx::query_as(
         "SELECT p.scope,p.project_id,p.principal_role,p.capability,p.effect FROM mcp_tool_policies p JOIN mcp_tools t ON t.id=p.tool_id WHERE t.name='code_search'",
     ).fetch_all(&fixture.state.db).await.unwrap();

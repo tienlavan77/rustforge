@@ -16,6 +16,8 @@ use forgerust::{
 };
 use sqlx::{MySqlPool, Row};
 use std::{
+    env,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -50,14 +52,20 @@ async fn search_baseline_matrix() {
     let pool = create_pool(&settings.database).await.unwrap();
     run_migrations(&pool).await.unwrap();
     let name = format!("phase3-benchmark-{}", Uuid::new_v4().simple());
+    let root: PathBuf = env::current_dir()
+        .unwrap()
+        .join(".forgerust/tmp")
+        .join(&name);
     let id = sqlx::query("INSERT INTO projects(name,slug,root_path) VALUES (?,?,?)")
         .bind(&name)
         .bind(&name)
-        .bind(format!(".forgerust/tmp/{name}"))
+        .bind(root.to_string_lossy().as_ref())
         .execute(&pool)
         .await
         .unwrap()
         .last_insert_id();
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(id).await.unwrap();
     let scope = CodeIndexScope::new(id).unwrap();
     let file_count = std::env::var("SEARCH_BENCHMARK_FILES")
         .ok()
@@ -296,6 +304,7 @@ async fn search_baseline_matrix() {
             samples[samples.len() - 1]
         );
     }
+    files.remove_project_root(id).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(id)
         .execute(&pool)

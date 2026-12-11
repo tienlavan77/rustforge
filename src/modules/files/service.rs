@@ -220,6 +220,7 @@ impl FileService {
         relative_path: &str,
     ) -> Result<FileContent, FileServiceError> {
         let root = self.root(project_id).await?;
+        let _guard = Self::workspace_read_guard_at(&root, project_id)?;
         let path = path_policy::resolve(&root, relative_path)?;
         let content = fs::read(&path)?;
         Ok(FileContent {
@@ -238,6 +239,7 @@ impl FileService {
         max_bytes: usize,
     ) -> Result<Vec<u8>, FileServiceError> {
         let root = self.root(project_id).await?;
+        let _guard = Self::workspace_read_guard_at(&root, project_id)?;
         let path = path_policy::resolve(&root, relative_path)?;
         if !fs::metadata(&path)?.is_file() {
             return Err(FileServiceError::InvalidRelativePath(
@@ -262,6 +264,7 @@ impl FileService {
         relative_path: &str,
     ) -> Result<FileFingerprint, FileServiceError> {
         let root = self.root(project_id).await?;
+        let _guard = Self::workspace_read_guard_at(&root, project_id)?;
         let path = path_policy::resolve(&root, relative_path)?;
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() {
@@ -338,9 +341,26 @@ impl FileService {
         expected_checksum: Option<&str>,
     ) -> Result<FileWriteResult, FileServiceError> {
         let root = self.root(project_id).await?;
+        let _guard = Self::workspace_write_guard_wait(&root, project_id).await?;
+        let normalized = path_policy::normalize_relative_path(relative_path)?;
+        let canonical_root = fs::canonicalize(&root)?;
+        let safe_target = canonical_root.join(&normalized);
+        let mut ancestor = safe_target.clone();
+        while !ancestor.exists() {
+            if !ancestor.pop() {
+                return Err(FileServiceError::PathTraversalNotAllowed);
+            }
+        }
+        if !fs::canonicalize(ancestor)?.starts_with(&canonical_root) {
+            return Err(FileServiceError::SymlinkOutsideProjectRoot);
+        }
         if let Some(parent) = Path::new(relative_path).parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(root.join(parent))?;
+                fs::create_dir_all(
+                    safe_target
+                        .parent()
+                        .ok_or(FileServiceError::PathTraversalNotAllowed)?,
+                )?;
             }
         }
         let path = path_policy::resolve(&root, relative_path)?;
@@ -372,6 +392,7 @@ impl FileService {
         expected_checksum: &str,
     ) -> Result<(), FileServiceError> {
         let root = self.root(project_id).await?;
+        let _guard = Self::workspace_write_guard_wait(&root, project_id).await?;
         let path = path_policy::resolve(&root, relative_path)?;
         path_policy::ensure_deletable(&root, &path)?;
         let current = checksum::calculate(&fs::read(&path)?);
@@ -610,7 +631,7 @@ impl FileService {
 
     /// Resolve a project root from the database.
     /// Lấy root project từ database.
-    async fn root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {
+    pub(super) async fn root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {
         let root: Option<String> =
             sqlx::query_scalar("SELECT root_path FROM projects WHERE id = ? LIMIT 1")
                 .bind(project_id)

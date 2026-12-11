@@ -22,6 +22,7 @@ pub enum ToolCapability {
     CodeSearch,
     CodeRead,
     CodeGrep,
+    EditWorkspace,
 }
 
 /// Lifecycle status controlling whether a tool can receive invocations.
@@ -46,6 +47,15 @@ pub enum ToolHandler {
     CodeSearch,
     CodeRead,
     CodeGrep,
+    EditBegin,
+    EditStatus,
+    EditDiff,
+    EditFile,
+    WriteFile,
+    DeleteFile,
+    ApplyPatch,
+    EditCommit,
+    EditDiscard,
 }
 
 /// Resolve only handlers compiled into the trusted ForgeRust binary.
@@ -58,6 +68,15 @@ pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
         "code_search" => Some(ToolHandler::CodeSearch),
         "code_read" => Some(ToolHandler::CodeRead),
         "code_grep" => Some(ToolHandler::CodeGrep),
+        "edit_begin" => Some(ToolHandler::EditBegin),
+        "edit_status" => Some(ToolHandler::EditStatus),
+        "edit_diff" => Some(ToolHandler::EditDiff),
+        "edit_file" => Some(ToolHandler::EditFile),
+        "write_file" => Some(ToolHandler::WriteFile),
+        "delete_file" => Some(ToolHandler::DeleteFile),
+        "apply_patch" => Some(ToolHandler::ApplyPatch),
+        "edit_commit" => Some(ToolHandler::EditCommit),
+        "edit_discard" => Some(ToolHandler::EditDiscard),
         _ => None,
     }
 }
@@ -72,6 +91,15 @@ pub fn handler_key(handler: ToolHandler) -> &'static str {
         ToolHandler::CodeSearch => "code_search",
         ToolHandler::CodeRead => "code_read",
         ToolHandler::CodeGrep => "code_grep",
+        ToolHandler::EditBegin => "edit_begin",
+        ToolHandler::EditStatus => "edit_status",
+        ToolHandler::EditDiff => "edit_diff",
+        ToolHandler::EditFile => "edit_file",
+        ToolHandler::WriteFile => "write_file",
+        ToolHandler::DeleteFile => "delete_file",
+        ToolHandler::ApplyPatch => "apply_patch",
+        ToolHandler::EditCommit => "edit_commit",
+        ToolHandler::EditDiscard => "edit_discard",
     }
 }
 

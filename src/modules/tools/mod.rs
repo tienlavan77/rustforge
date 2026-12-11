@@ -7,3 +7,6 @@ pub mod code_read_daemon;
 pub mod code_search;
 pub mod edit_overlay;
 pub mod skill_search;
+
+pub mod edit_commit;
+mod edit_patch;

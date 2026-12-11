@@ -41,7 +41,8 @@ pub fn normalize_relative_path(relative_path: &str) -> Result<String, FileServic
 pub fn is_denied_path(relative_path: &str) -> bool {
     let normalized = relative_path.replace('\\', "/").to_ascii_lowercase();
     let segments: Vec<&str> = normalized.split('/').collect();
-    segments.contains(&".git")
+    segments.contains(&".forgerust")
+        || segments.contains(&".git")
         || segments.iter().any(|segment| {
             *segment == ".env"
                 || segment.starts_with(".env.")

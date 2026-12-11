@@ -198,7 +198,18 @@ pub(super) async fn initialize(
             if let Some(existing_id) = exists {
                 if matches!(
                     item.name.as_str(),
-                    "code_search" | "code_read" | "code_grep"
+                    "code_search"
+                        | "code_read"
+                        | "code_grep"
+                        | "edit_begin"
+                        | "edit_status"
+                        | "edit_diff"
+                        | "edit_file"
+                        | "write_file"
+                        | "delete_file"
+                        | "apply_patch"
+                        | "edit_commit"
+                        | "edit_discard"
                 ) {
                     sqlx::query(
                         "UPDATE mcp_tools SET description=?, input_schema=?, schema_hash=? WHERE id=?",
@@ -215,7 +226,18 @@ pub(super) async fn initialize(
             let id = insert(&mut tx, &item, "enabled").await?;
             let scopes = if matches!(
                 item.name.as_str(),
-                "code_search" | "code_read" | "code_grep"
+                "code_search"
+                    | "code_read"
+                    | "code_grep"
+                    | "edit_begin"
+                    | "edit_status"
+                    | "edit_diff"
+                    | "edit_file"
+                    | "write_file"
+                    | "delete_file"
+                    | "apply_patch"
+                    | "edit_commit"
+                    | "edit_discard"
             ) {
                 vec![("project", "admin")]
             } else {
@@ -318,7 +340,18 @@ pub(super) async fn stdio_visible_names(
                 && (project_id.is_some()
                     || !matches!(
                         definition.name.as_str(),
-                        "code_search" | "code_read" | "code_grep"
+                        "code_search"
+                            | "code_read"
+                            | "code_grep"
+                            | "edit_begin"
+                            | "edit_status"
+                            | "edit_diff"
+                            | "edit_file"
+                            | "write_file"
+                            | "delete_file"
+                            | "apply_patch"
+                            | "edit_commit"
+                            | "edit_discard"
                     ))
         }),
         &rules,
@@ -356,9 +389,9 @@ async fn ensure_code_search_project_policy(
 /// Validate rows against immutable compiled manifest evidence before loading them.
 /// Kiểm tra các dòng bằng manifest biên dịch bất biến trước khi nạp.
 async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdminError> {
-    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 16")
+    let rows: Vec<Row> = sqlx::query_as("SELECT id,name,version,description,input_schema,schema_hash,handler,handler_key,status FROM mcp_tools ORDER BY id LIMIT 32")
         .fetch_all(&mut *conn).await?;
-    if rows.len() > 8 {
+    if rows.len() > builtin_definitions().len() + 1 {
         return Err(McpAdminError::Unavailable);
     }
     let mut definitions = Vec::new();
@@ -391,6 +424,15 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                     | ("CodeSearch", "code_search")
                     | ("CodeRead", "code_read")
                     | ("CodeGrep", "code_grep")
+                    | ("edit_begin", "edit_begin")
+                    | ("edit_status", "edit_status")
+                    | ("edit_diff", "edit_diff")
+                    | ("edit_file", "edit_file")
+                    | ("write_file", "write_file")
+                    | ("delete_file", "delete_file")
+                    | ("apply_patch", "apply_patch")
+                    | ("edit_commit", "edit_commit")
+                    | ("edit_discard", "edit_discard")
             )
             || caps != expected
         {

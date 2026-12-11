@@ -405,7 +405,7 @@ async fn wait_for_job_terminal(pool: &MySqlPool, id: u64, path: &str) -> TestRes
                 "SELECT id,status,event_type,attempts,error_message FROM code_index_jobs WHERE project_id=? AND path=? ORDER BY id DESC LIMIT 5",
             ).bind(id).bind(path).fetch_all(pool).await?;
             if let Some((job_id, status, event, attempts, error)) = rows.first() {
-                if status == "completed" { return Ok::<(), sqlx::Error>(()); }
+                if status == "completed" || (status == "skipped" && error.as_deref() == Some("Source checksum is unchanged")) { return Ok::<(), sqlx::Error>(()); }
                 if status == "failed" || status == "skipped" { return Err(sqlx::Error::Protocol(format!("job {job_id} path={path} event={event} status={status} attempts={attempts} error={error:?}"))); }
             }
             sleep(Duration::from_millis(50)).await;

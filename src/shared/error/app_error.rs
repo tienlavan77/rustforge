@@ -159,6 +159,10 @@ impl From<FileServiceError> for AppError {
     /// Ánh xạ lỗi an toàn filesystem và lưu trữ mà không làm lộ đường dẫn nội bộ.
     fn from(error: FileServiceError) -> Self {
         match error {
+            FileServiceError::WorkspaceBusy => Self::Conflict("Project files are busy".into()),
+            FileServiceError::RecoveryRequired => {
+                Self::Conflict("Project file recovery is required".into())
+            }
             FileServiceError::ProjectNotFound | FileServiceError::FileNotFound => Self::NotFound,
             FileServiceError::ReadLimitExceeded => {
                 Self::BadRequest("Project file exceeds read limit".into())
@@ -206,6 +210,9 @@ impl From<CodeReadError> for AppError {
                 Self::Conflict("Symbol name is ambiguous in file".into())
             }
             CodeReadError::StaleIndex { .. } => Self::Conflict("Code index is stale".into()),
+            CodeReadError::StagedFileUnindexed => {
+                Self::Conflict("Staged file has no committed symbol index".into())
+            }
             CodeReadError::CacheCapacityExceeded => {
                 Self::InternalServerError("Code cache capacity exceeded".into())
             }

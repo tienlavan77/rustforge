@@ -37,6 +37,10 @@ async fn project(pool: &MySqlPool) -> CodeIndexScope {
     .await
     .unwrap()
     .last_insert_id();
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .create_project_root(id)
+        .await
+        .unwrap();
     CodeIndexScope::new(id).unwrap()
 }
 
@@ -127,6 +131,12 @@ async fn search_is_project_scoped_and_evidence_backed() {
     .await
     .unwrap();
     assert!(none.results.iter().all(|r| r.path != "other/project.rs"));
+    for owned in [a, b] {
+        forgerust::modules::files::service::FileService::new(pool.clone())
+            .remove_project_root(owned.project_id())
+            .await
+            .unwrap();
+    }
     sqlx::query("DELETE FROM projects WHERE id IN (?,?)")
         .bind(a.project_id())
         .bind(b.project_id())
@@ -203,6 +213,10 @@ async fn search_rejects_stale_mutations() {
             .iter()
             .all(|r| !matches!(r.status, SearchResultStatus::Current))
     );
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -279,6 +293,10 @@ async fn search_related_uses_published_graph_evidence() {
             .iter()
             .any(|related| related.path.as_deref() == Some("src/functions.rs"))
     );
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -337,6 +355,10 @@ async fn search_related_rejects_stale_publication() {
         .unwrap();
     let stale = search(&pool, request).await.unwrap();
     assert!(stale.results.iter().all(|result| result.related.is_empty()));
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -391,6 +413,10 @@ async fn related_edges_keep_stable_ids_and_limit() {
     if let Some(edge) = seed.related.first() {
         assert!(edge.edge_id > 0);
     }
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -496,6 +522,10 @@ async fn ambiguous_related_edges_expose_deterministic_candidates() {
         assert_eq!(related.candidates[1].path.as_deref(), Some("src/b.rs"));
         assert_ne!(related.resolution_status, "resolved");
     }
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -597,6 +627,12 @@ async fn candidate_debug_is_project_scoped() {
             .flat_map(|r| &r.related)
             .all(|r| r.edge_id != edge_b)
     );
+    for owned in [a, b] {
+        forgerust::modules::files::service::FileService::new(pool.clone())
+            .remove_project_root(owned.project_id())
+            .await
+            .unwrap();
+    }
     sqlx::query("DELETE FROM projects WHERE id IN (?,?)")
         .bind(a.project_id())
         .bind(b.project_id())
@@ -670,6 +706,10 @@ async fn cli_search_json_process_smoke() {
             .all(|row| row["related"].is_array())
     );
     files.remove_project_root(scope.project_id()).await.unwrap();
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -757,6 +797,10 @@ async fn relation_specific_fixtures_preserve_graph_evidence() {
         );
         let _ = target_column;
     }
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -834,6 +878,10 @@ async fn multi_relation_edges_are_preserved_and_stable() {
             .iter()
             .any(|edge| edge.path.as_deref() == Some("src/other.rs") && edge.relation == "imports")
     );
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -923,6 +971,10 @@ async fn tests_relation_returns_authoritative_direction_and_scope() {
     assert_eq!(related.target_sha256.as_deref(), Some(source_sha.as_str()));
     assert_eq!(related.index_version, Some(index_version));
     assert_eq!(related.graph_version, Some(1));
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -978,6 +1030,10 @@ async fn production_replace_file_creates_tests_relation_in_both_orders() {
         replace_file(scope, &pool, &test_scan).await.unwrap();
         let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM code_index_tests WHERE project_id=? AND test_name='register_test'").bind(scope.project_id()).fetch_one(&pool).await.unwrap();
         assert_eq!(count, count_after);
+        forgerust::modules::files::service::FileService::new(pool.clone())
+            .remove_project_root(scope.project_id())
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM projects WHERE id=?")
             .bind(scope.project_id())
             .execute(&pool)
@@ -1069,6 +1125,10 @@ async fn tests_relation_rejects_stale_test_checksum() {
             .flat_map(|r| &r.related)
             .all(|edge| edge.relation != "tests")
     );
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -1139,6 +1199,10 @@ async fn tests_relation_rejects_stale_source_checksum() {
             .flat_map(|r| &r.related)
             .all(|edge| edge.relation != "tests")
     );
+    forgerust::modules::files::service::FileService::new(pool.clone())
+        .remove_project_root(scope.project_id())
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(scope.project_id())
         .execute(&pool)
@@ -1221,6 +1285,10 @@ async fn tests_relation_disappears_after_endpoint_delete() {
                 .flat_map(|r| &r.related)
                 .all(|edge| edge.relation != "tests")
         );
+        forgerust::modules::files::service::FileService::new(pool.clone())
+            .remove_project_root(scope.project_id())
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM projects WHERE id=?")
             .bind(scope.project_id())
             .execute(&pool)

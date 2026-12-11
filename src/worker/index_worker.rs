@@ -23,6 +23,21 @@ pub async fn process_once(
     files: FileService,
     registry: &ParserRegistry,
 ) -> Result<bool, AppError> {
+    // Resume disk/queue obligations even when the session that committed them no longer exists.
+    // Resume nghĩa vụ disk/queue kể cả khi session commit đã kết thúc.
+    let receipts = match files.recover_workspace_commits(project_id).await {
+        Ok(receipts) => receipts,
+        Err(FileServiceError::WorkspaceBusy) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for receipt in receipts {
+        crate::modules::tools::edit_commit::dispatch(&pool, &files, None, &receipt).await?;
+    }
+    let _read_guard = match files.workspace_read_guard(project_id).await {
+        Ok(guard) => guard,
+        Err(FileServiceError::WorkspaceBusy) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
     let scope = CodeIndexScope::new(project_id)?;
     let queue = IndexJobQueue::new(pool.clone());
     let Some(job) = queue.claim_next(scope).await? else {
@@ -125,6 +140,7 @@ pub async fn run_until_idle(
             return Ok(());
         }
         if !process_once(project_id, pool.clone(), files.clone(), &registry).await? {
+            let _read_guard = files.workspace_read_guard(project_id).await?;
             while graph_reconciliation::process_reconciliation_once(
                 &pool,
                 CodeIndexScope::new(project_id)?,
@@ -135,6 +151,8 @@ pub async fn run_until_idle(
                     return Ok(());
                 }
             }
+            drop(_read_guard);
+            crate::modules::tools::edit_commit::resume(&pool, &files, None, project_id).await?;
             return Ok(());
         }
         tokio::task::yield_now().await;

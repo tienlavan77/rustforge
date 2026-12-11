@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::edit_overlay::{EditOverlaySource, StagedEntry};
 use crate::modules::files::{
     checksum, error::FileServiceError, model::FileFingerprint, service::FileService,
 };
@@ -301,6 +302,7 @@ pub enum CodeReadError {
         indexed_sha256: String,
         current_sha256: String,
     },
+    StagedFileUnindexed,
 }
 
 impl std::fmt::Display for CodeReadError {
@@ -318,8 +320,109 @@ impl std::fmt::Display for CodeReadError {
             Self::SymbolNotFound => write!(formatter, "Indexed symbol not found in file"),
             Self::AmbiguousSymbol { .. } => write!(formatter, "Symbol name is ambiguous in file"),
             Self::StaleIndex { .. } => write!(formatter, "Code index is stale"),
+            Self::StagedFileUnindexed => {
+                write!(formatter, "Staged file has no committed symbol index")
+            }
         }
     }
+}
+
+/// Read source with staged overlay precedence while preserving cache isolation.
+/// Đọc source với overlay staged ưu tiên nhưng vẫn giữ cách ly CodeCache.
+/// Staged bytes are read from an immutable snapshot and never inserted into cache.
+/// Byte staged được đọc từ snapshot bất biến và tuyệt đối không chèn vào cache.
+pub async fn read_with_overlay(
+    files: &FileService,
+    cache: &CodeCache,
+    overlay: &dyn EditOverlaySource,
+    project_id: u64,
+    workspace_id: Option<&str>,
+    request: ReadCodeRequest,
+) -> Result<ReadCodeResponse, CodeReadError> {
+    if request.project_id != project_id {
+        return Err(CodeReadError::ExcludedPath);
+    }
+    let path = normalize_path(&request.path)?;
+    if files.path_matches_exclude(project_id, &path).await? {
+        return Err(CodeReadError::ExcludedPath);
+    }
+    let snapshot = overlay.snapshot(project_id, workspace_id);
+    if workspace_id.is_some() && snapshot.workspace_id.as_deref() != workspace_id {
+        return Err(CodeReadError::ExcludedPath);
+    }
+    if let Some(entry) = snapshot.entries.get(&path) {
+        match entry {
+            StagedEntry::Deleted { .. } => {
+                return Err(CodeReadError::FileService(FileServiceError::FileNotFound));
+            }
+            StagedEntry::Modified {
+                content,
+                staged_sha256,
+                ..
+            }
+            | StagedEntry::Created {
+                content,
+                staged_sha256,
+            } => {
+                if request
+                    .expected_sha256
+                    .as_deref()
+                    .is_some_and(|expected| expected != staged_sha256)
+                {
+                    return Err(CodeReadError::StaleIndex {
+                        indexed_sha256: request.expected_sha256.clone().unwrap_or_default(),
+                        current_sha256: staged_sha256.clone(),
+                    });
+                }
+                let text =
+                    String::from_utf8(content.to_vec()).map_err(|_| CodeReadError::InvalidUtf8)?;
+                return response_from_text(
+                    project_id,
+                    path,
+                    staged_sha256.clone(),
+                    text,
+                    request.start_line,
+                    request.end_line,
+                    false,
+                );
+            }
+        }
+    }
+    read_with_cache(files, cache, request).await
+}
+
+/// Build a bounded read response from exact UTF-8 bytes without touching CodeCache.
+/// Dựng response đọc bounded từ byte UTF-8 chính xác mà không chạm CodeCache.
+fn response_from_text(
+    project_id: u64,
+    path: String,
+    sha256: String,
+    content: String,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    stale_against_index: bool,
+) -> Result<ReadCodeResponse, CodeReadError> {
+    let lines = split_lines(&content);
+    let total_lines = lines.len() as u32;
+    let (start_line, end_line, mut truncated) = resolve_range(start_line, end_line, total_lines)?;
+    let selected = if total_lines == 0 {
+        String::new()
+    } else {
+        lines[(start_line - 1) as usize..end_line as usize].concat()
+    };
+    let excerpt = truncate_utf8(&selected, MAX_READ_RESPONSE_BYTES, &mut truncated);
+    Ok(ReadCodeResponse {
+        project_id,
+        path,
+        start_line,
+        end_line,
+        total_lines,
+        sha256,
+        content: excerpt,
+        truncated,
+        stale_against_expected: false,
+        stale_against_index,
+    })
 }
 
 impl std::error::Error for CodeReadError {}
@@ -348,6 +451,7 @@ pub async fn read_with_cache(
     cache: &CodeCache,
     request: ReadCodeRequest,
 ) -> Result<ReadCodeResponse, CodeReadError> {
+    let _read_guard = files.workspace_read_guard(request.project_id).await?;
     let path = normalize_path(&request.path)?;
     if files
         .path_matches_exclude(request.project_id, &path)
@@ -455,6 +559,7 @@ pub async fn read_indexed_symbol_with_cache(
     symbol: &str,
     expected_sha256: Option<String>,
 ) -> Result<ReadCodeResponse, CodeReadError> {
+    let _read_guard = files.workspace_read_guard(project_id).await?;
     let normalized_path = normalize_path(path)?;
     let symbol = symbol.trim();
     if symbol.is_empty() || symbol.len() > 256 {
@@ -519,17 +624,12 @@ fn line_offsets(content: &str) -> Vec<u32> {
 /// Normalize a project-relative path without resolving it outside FileService.
 /// Chuẩn hóa path tương đối của project mà không resolve vượt boundary FileService.
 fn normalize_path(path: &str) -> Result<String, CodeReadError> {
-    let normalized = path.replace('\\', "/");
-    if normalized.len() > 512
-        || normalized.is_empty()
-        || normalized.starts_with('/')
-        || normalized
-            .bytes()
-            .any(|byte| byte == 0 || byte.is_ascii_control())
+    let normalized = crate::modules::files::path_policy::normalize_relative_path(path)?;
+    if normalized.is_empty()
+        || normalized.len() > 512
+        || crate::modules::files::path_policy::is_denied_path(&normalized)
     {
-        return Err(CodeReadError::FileService(
-            FileServiceError::InvalidRelativePath(path.to_owned()),
-        ));
+        return Err(CodeReadError::ExcludedPath);
     }
     Ok(normalized)
 }

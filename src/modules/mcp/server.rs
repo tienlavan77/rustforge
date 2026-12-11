@@ -25,7 +25,7 @@ use crate::modules::{
     tools::{
         code_grep::{self, CaseMode, GrepMode, GrepRequest, SortMode},
         code_search::{self, SearchRequest},
-        edit_overlay::{EditOverlaySource, NoopEditOverlay},
+        edit_overlay::{EditOverlaySource, EditWorkspace},
     },
 };
 
@@ -41,6 +41,8 @@ pub(super) struct Session {
     client_list_changed: bool,
     pub(super) code_cache: Arc<CodeCache>,
     edit_overlay: Arc<dyn EditOverlaySource>,
+    edit_workspace: Arc<EditWorkspace>,
+    active_workspace_id: Option<String>,
 }
 
 /// Expose bounded cache metrics for production-path non-interference tests.
@@ -126,14 +128,20 @@ impl Session {
             "mcp_session_created"
         );
         let snapshot = registry.snapshot(&skill_policy());
+        let edit_workspace = Arc::new(EditWorkspace::new());
         Self {
             project_id,
             discovered: HashMap::new(),
             snapshot,
             notifications: VecDeque::new(),
             client_list_changed: true,
-            code_cache: Arc::new(CodeCache::new()),
-            edit_overlay: Arc::new(NoopEditOverlay),
+            code_cache: {
+                static CACHE: std::sync::OnceLock<Arc<CodeCache>> = std::sync::OnceLock::new();
+                Arc::clone(CACHE.get_or_init(|| Arc::new(CodeCache::new())))
+            },
+            edit_overlay: edit_workspace.clone(),
+            edit_workspace,
+            active_workspace_id: None,
         }
     }
 
@@ -141,6 +149,28 @@ impl Session {
     /// Trả project binding bất biến để đánh giá policy hiện hành.
     pub(super) fn project_id(&self) -> Option<u64> {
         self.project_id
+    }
+
+    /// Return the server-owned active workspace binding for this session.
+    /// Trả binding workspace đang hoạt động do server sở hữu của session.
+    pub(super) fn workspace_id(&self) -> Option<&str> {
+        self.active_workspace_id.as_deref()
+    }
+
+    /// Bind one newly created workspace to this trusted session.
+    /// Gắn workspace mới tạo vào session đáng tin cậy này.
+    fn bind_workspace(&mut self, workspace_id: String) -> Result<(), ToolError> {
+        if self.active_workspace_id.is_some() {
+            return Err((-32000, "workspace_already_active"));
+        }
+        self.active_workspace_id = Some(workspace_id);
+        Ok(())
+    }
+
+    /// Clear the active workspace binding after a successful lifecycle transition.
+    /// Xóa binding workspace sau transition vòng đời thành công.
+    fn clear_workspace(&mut self) {
+        self.active_workspace_id = None;
     }
 
     /// Refresh the session snapshot without changing its project or policy.
@@ -260,6 +290,7 @@ pub(super) fn skill_policy() -> ToolPolicy {
             ToolCapability::CodeSearch,
             ToolCapability::CodeRead,
             ToolCapability::CodeGrep,
+            ToolCapability::EditWorkspace,
         ],
     }
 }
@@ -304,6 +335,51 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
             ToolHandler::CodeGrep,
             vec![ToolCapability::CodeGrep],
         ),
+        (
+            "edit_begin",
+            ToolHandler::EditBegin,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "edit_status",
+            ToolHandler::EditStatus,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "edit_diff",
+            ToolHandler::EditDiff,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "edit_file",
+            ToolHandler::EditFile,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "write_file",
+            ToolHandler::WriteFile,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "delete_file",
+            ToolHandler::DeleteFile,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "apply_patch",
+            ToolHandler::ApplyPatch,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "edit_commit",
+            ToolHandler::EditCommit,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
+            "edit_discard",
+            ToolHandler::EditDiscard,
+            vec![ToolCapability::EditWorkspace],
+        ),
     ]
     .into_iter()
     .map(|(name, handler, capabilities)| {
@@ -331,7 +407,18 @@ pub(super) fn bootstrap_registry() -> ToolRegistry {
     ToolRegistry::bootstrap(builtin_definitions().into_iter().filter(|tool| {
         !matches!(
             tool.name.as_str(),
-            "code_search" | "code_read" | "code_grep"
+            "code_search"
+                | "code_read"
+                | "code_grep"
+                | "edit_begin"
+                | "edit_status"
+                | "edit_diff"
+                | "edit_file"
+                | "write_file"
+                | "delete_file"
+                | "apply_patch"
+                | "edit_commit"
+                | "edit_discard"
         )
     }))
     .expect("trusted MCP catalog must be valid")
@@ -451,6 +538,51 @@ fn tool(name: &str) -> Value {
         "code_grep" => (
             "Search bounded project files through FileService using the trusted MCP project context.",
             json!({"mode":{"type":"string","enum":["matches","files_with_matches","files_without_match","count","count_matches","files"]},"pattern":{"type":["string","null"],"minLength":1,"maxLength":512},"patterns":{"type":["array","null"],"minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512}},"fixed_strings":{"type":"boolean"},"case_mode":{"type":"string","enum":["smart","sensitive","insensitive"]},"word":{"type":"boolean"},"line_regexp":{"type":"boolean"},"invert_match":{"type":"boolean"},"only_matching":{"type":"boolean"},"multiline":{"type":"boolean"},"multiline_dotall":{"type":"boolean"},"crlf":{"type":"boolean"},"path":{"type":["string","null"],"maxLength":512},"paths":{"type":["array","null"],"minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":512}},"glob":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128}},"iglob":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128}},"file_type":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64}},"type_not":{"type":["array","null"],"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64}},"max_depth":{"type":["integer","null"],"minimum":1,"maximum":32},"max_filesize":{"type":["integer","null"],"minimum":1,"maximum":10485760},"include_hidden":{"type":"boolean"},"respect_gitignore":{"type":"boolean"},"context_lines":{"type":"integer","minimum":0,"maximum":10},"before_context":{"type":["integer","null"],"minimum":0,"maximum":10},"after_context":{"type":["integer","null"],"minimum":0,"maximum":10},"limit":{"type":"integer","minimum":1,"maximum":500},"max_per_file":{"type":"integer","minimum":1,"maximum":100},"max_columns":{"type":"integer","minimum":40,"maximum":2000},"sort":{"type":"string","enum":["path","modified","none"]},"sort_desc":{"type":"boolean"},"stats":{"type":"boolean"},"include_overlay":{"type":"boolean"},"include_symbols":{"type":"boolean"}}),
+            json!([]),
+        ),
+        "edit_begin" => (
+            "Begin a bounded project edit workspace.",
+            json!({}),
+            json!([]),
+        ),
+        "edit_status" => (
+            "Return bounded status for the active edit workspace.",
+            json!({}),
+            json!([]),
+        ),
+        "edit_diff" => (
+            "Return a bounded diff for the active edit workspace.",
+            json!({"path":{"type":["string","null"],"maxLength":512}}),
+            json!([]),
+        ),
+        "edit_file" => (
+            "Stage a bounded string replacement in the active workspace.",
+            json!({"path":{"type":"string","minLength":1,"maxLength":512},"old_string":{"type":"string","maxLength":65536},"new_string":{"type":"string","maxLength":65536},"replace_all":{"type":"boolean"},"expected_sha256":{"type":["string","null"],"maxLength":71}}),
+            json!(["path", "old_string", "new_string"]),
+        ),
+        "write_file" => (
+            "Stage complete file content in the active workspace.",
+            json!({"path":{"type":"string","minLength":1,"maxLength":512},"content":{"type":"string","maxLength":8388608},"expected_sha256":{"type":["string","null"],"maxLength":71}}),
+            json!(["path", "content"]),
+        ),
+        "delete_file" => (
+            "Stage deletion of a project file in the active workspace.",
+            json!({"path":{"type":"string","minLength":1,"maxLength":512}}),
+            json!(["path"]),
+        ),
+        "apply_patch" => (
+            "Stage an all-or-nothing bounded patch in the active workspace.",
+            json!({"patch":{"type":"string","minLength":1,"maxLength":262144}}),
+            json!(["patch"]),
+        ),
+        "edit_commit" => (
+            "Commit the active workspace through the project file boundary.",
+            json!({}),
+            json!([]),
+        ),
+        "edit_discard" => (
+            "Discard the active workspace without changing disk.",
+            json!({}),
             json!([]),
         ),
         _ => (
@@ -574,7 +706,12 @@ pub(super) fn admit_tool(
     // Chỉ chấp nhận marker project trùng từ adapter cũ để kiểm tra nhất quán;
     // quyền truy cập vẫn chỉ lấy từ Session.project_id đáng tin cậy.
     let mut validation_args = args.clone();
-    if name == "code_grep" && args.get("project_id").is_some() {
+    if (name == "code_grep"
+        || definition
+            .capabilities
+            .contains(&ToolCapability::EditWorkspace))
+        && args.get("project_id").is_some()
+    {
         return Err(INVALID);
     }
     if let Some(caller_project_id) = args.get("project_id") {
@@ -606,6 +743,182 @@ async fn run_tool(
     let args = &params["arguments"];
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     let number = |key: &str, default: u16| args[key].as_u64().map_or(default, |n| n as u16);
+    if matches!(
+        handler,
+        ToolHandler::EditBegin
+            | ToolHandler::EditStatus
+            | ToolHandler::EditDiff
+            | ToolHandler::EditFile
+            | ToolHandler::WriteFile
+            | ToolHandler::DeleteFile
+            | ToolHandler::ApplyPatch
+            | ToolHandler::EditCommit
+            | ToolHandler::EditDiscard
+    ) {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let files = crate::modules::files::service::FileService::new(pool.clone());
+        match handler {
+            ToolHandler::EditBegin => {
+                if session.workspace_id().is_some() {
+                    return Err((-32000, "workspace_already_active"));
+                }
+                crate::modules::tools::edit_commit::resume(
+                    pool,
+                    &files,
+                    Some(&session.code_cache),
+                    project_id,
+                )
+                .await
+                .map_err(|_| (-32000, "recovery_required"))?;
+                let id = session.edit_workspace.begin(project_id);
+                session.bind_workspace(id.clone())?;
+                let status = session
+                    .edit_workspace
+                    .status(project_id, &id)
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            ToolHandler::EditStatus => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?;
+                let status = session
+                    .edit_workspace
+                    .status(project_id, id)
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            ToolHandler::WriteFile => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                let path = string("path").ok_or(INVALID)?;
+                let content = string("content").ok_or(INVALID)?.into_bytes();
+                let status = session
+                    .edit_workspace
+                    .write_file(
+                        &files,
+                        project_id,
+                        &id,
+                        &path,
+                        content,
+                        string("expected_sha256").as_deref(),
+                    )
+                    .await
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            ToolHandler::EditFile => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                let status = session
+                    .edit_workspace
+                    .edit_file(
+                        &files,
+                        project_id,
+                        &id,
+                        &string("path").ok_or(INVALID)?,
+                        &string("old_string").ok_or(INVALID)?,
+                        &string("new_string").ok_or(INVALID)?,
+                        args["replace_all"].as_bool().unwrap_or(false),
+                        string("expected_sha256").as_deref(),
+                    )
+                    .await
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            ToolHandler::DeleteFile => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                let path = string("path").ok_or(INVALID)?;
+                let status = session
+                    .edit_workspace
+                    .delete_file(&files, project_id, &id, &path)
+                    .await
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            ToolHandler::EditDiscard => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                session
+                    .edit_workspace
+                    .discard(project_id, &id)
+                    .map_err(edit_workspace_error)?;
+                session.clear_workspace();
+                return Ok(json!({"state":"aborted","workspace_id":id}));
+            }
+            ToolHandler::EditDiff => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?;
+                return session
+                    .edit_workspace
+                    .diff(&files, project_id, id, string("path").as_deref())
+                    .await
+                    .map_err(edit_workspace_error);
+            }
+            ToolHandler::EditCommit => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                let committed = session
+                    .edit_workspace
+                    .commit(&files, project_id, &id)
+                    .await
+                    .map_err(edit_workspace_error)?;
+                // Disk success hands retry to the durable receipt, never to a dangling RAM binding.
+                // Disk thành công bàn giao retry cho receipt bền vững, không cho binding RAM dangling.
+                session.clear_workspace();
+                let pending = if let Some(receipt) = &committed.receipt {
+                    crate::modules::tools::edit_commit::dispatch(
+                        pool,
+                        &files,
+                        Some(&session.code_cache),
+                        receipt,
+                    )
+                    .await
+                    .is_err()
+                } else {
+                    false
+                };
+                tracing::info!(
+                    project_id,
+                    generation = committed.status.version,
+                    files = committed.receipt.as_ref().map_or(0, |r| r.paths.len()),
+                    post_processing_pending = pending,
+                    "edit_commit_finalized"
+                );
+                return Ok(
+                    json!({"status": committed.status, "receipt": committed.receipt, "post_processing_pending": pending}),
+                );
+            }
+            ToolHandler::ApplyPatch => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?
+                    .to_owned();
+                let patch = string("patch").ok_or(INVALID)?;
+                let status = session
+                    .edit_workspace
+                    .apply_patch(&files, project_id, &id, &patch)
+                    .await
+                    .map_err(edit_workspace_error)?;
+                return serde_json::to_value(status).map_err(|_| (-32603, "internal_error"));
+            }
+            _ => unreachable!(),
+        }
+    }
     if handler == ToolHandler::CodeSearch {
         let project_id = session
             .project_id
@@ -633,8 +946,22 @@ async fn run_tool(
         let project_id = session
             .project_id
             .ok_or((-32000, "project_context_required"))?;
-        let path = string("path").ok_or(INVALID)?;
+        let path = crate::modules::tools::edit_overlay::validate_stage_path(
+            &string("path").ok_or(INVALID)?,
+        )
+        .map_err(edit_workspace_error)?;
         let symbol = string("symbol").ok_or(INVALID)?;
+        let snapshot = session
+            .edit_workspace
+            .checked_snapshot(project_id, session.workspace_id())
+            .map_err(edit_workspace_error)?;
+        match snapshot.entries.get(&path) {
+            Some(crate::modules::tools::edit_overlay::StagedEntry::Deleted { .. }) => {
+                return Err((-32000, "file_not_found"));
+            }
+            Some(_) => return Err((-32000, "staged_file_unindexed")),
+            None => {}
+        }
         let response = code_read::read_indexed_symbol_with_cache(
             &crate::modules::files::service::FileService::new(pool.clone()),
             &session.code_cache,
@@ -651,6 +978,10 @@ async fn run_tool(
         let project_id = session
             .project_id
             .ok_or((-32000, "project_context_required"))?;
+        session
+            .edit_workspace
+            .checked_snapshot(project_id, session.workspace_id())
+            .map_err(edit_workspace_error)?;
         let mode = match args["mode"].as_str().unwrap_or("matches") {
             "matches" => GrepMode::Matches,
             "files_with_matches" => GrepMode::FilesWithMatches,
@@ -710,7 +1041,7 @@ async fn run_tool(
             session.edit_overlay.as_ref(),
             GrepRequest {
                 project_id,
-                workspace_id: None,
+                workspace_id: session.workspace_id().map(str::to_owned),
                 mode,
                 pattern,
                 patterns,
@@ -916,6 +1247,7 @@ fn code_read_error(failure: crate::modules::tools::code_read::CodeReadError) -> 
         CodeReadError::SymbolNotFound => (-32000, "symbol_not_found"),
         CodeReadError::AmbiguousSymbol { .. } => (-32000, "ambiguous_symbol"),
         CodeReadError::StaleIndex { .. } => (-32000, "stale_index"),
+        CodeReadError::StagedFileUnindexed => (-32000, "staged_file_unindexed"),
         CodeReadError::FileService(
             crate::modules::files::error::FileServiceError::FileNotFound,
         ) => (-32000, "file_not_found"),
@@ -938,6 +1270,33 @@ fn code_grep_error(failure: code_grep::CodeGrepError) -> ToolError {
         CodeGrepError::Timeout => (-32000, "search_timeout"),
         CodeGrepError::FileService(_) => (-32603, "filesystem_unavailable"),
         CodeGrepError::Internal(_) => (-32603, "internal_error"),
+    }
+}
+
+/// Map edit workspace failures to stable MCP categories without exposing paths or content.
+/// Ánh xạ lỗi edit workspace thành nhóm MCP ổn định mà không lộ path hoặc content.
+fn edit_workspace_error(
+    failure: crate::modules::tools::edit_overlay::EditWorkspaceError,
+) -> ToolError {
+    use crate::modules::tools::edit_overlay::EditWorkspaceError;
+    match failure {
+        EditWorkspaceError::NotFound => (-32000, "workspace_not_found"),
+        EditWorkspaceError::ProjectMismatch => (-32000, "workspace_project_mismatch"),
+        EditWorkspaceError::Inactive => (-32000, "workspace_inactive"),
+        EditWorkspaceError::Conflict => (-32000, "base_changed"),
+        EditWorkspaceError::QuotaExceeded => (-32000, "workspace_quota_exceeded"),
+        EditWorkspaceError::InvalidPath(_) => (-32000, "denied_path"),
+        EditWorkspaceError::FileService(
+            crate::modules::files::error::FileServiceError::ChecksumMismatch { .. },
+        ) => (-32000, "base_changed"),
+        EditWorkspaceError::FileService(
+            crate::modules::files::error::FileServiceError::WorkspaceBusy,
+        ) => (-32000, "workspace_busy"),
+        EditWorkspaceError::FileService(
+            crate::modules::files::error::FileServiceError::RecoveryRequired,
+        ) => (-32000, "recovery_required"),
+        EditWorkspaceError::FileService(_) => (-32603, "workspace_filesystem_unavailable"),
+        EditWorkspaceError::RecoveryRequired => (-32000, "recovery_required"),
     }
 }
 

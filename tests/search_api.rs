@@ -141,6 +141,8 @@ async fn project_search_http_contract_is_authenticated_and_bounded() {
         .await
         .unwrap()
         .last_insert_id();
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(project_id).await.unwrap();
     let scope = CodeIndexScope::new(project_id).unwrap();
     let source = b"pub fn register_user() {}";
     let scanned = parse_scanned_file(
@@ -229,6 +231,7 @@ async fn project_search_http_contract_is_authenticated_and_bounded() {
     );
     let empty = app_search_status(project_id, pool.clone(), &token, "q=does-not-exist").await;
     assert_eq!(empty, StatusCode::OK);
+    files.remove_project_root(project_id).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id=?")
         .bind(project_id)
         .execute(&pool)
@@ -461,6 +464,9 @@ async fn project_search_does_not_cross_project_scope() {
         .await
         .unwrap()
         .last_insert_id();
+    let files = forgerust::modules::files::service::FileService::new(pool.clone());
+    files.create_project_root(a).await.unwrap();
+    files.create_project_root(b).await.unwrap();
     let scope = CodeIndexScope::new(b).unwrap();
     let source = b"pub fn only_in_project_b() {}";
     let scanned = parse_scanned_file(
@@ -493,6 +499,8 @@ async fn project_search_does_not_cross_project_scope() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(body["results"].as_array().unwrap().is_empty());
+    files.remove_project_root(a).await.unwrap();
+    files.remove_project_root(b).await.unwrap();
     sqlx::query("DELETE FROM projects WHERE id IN (?,?)")
         .bind(a)
         .bind(b)
