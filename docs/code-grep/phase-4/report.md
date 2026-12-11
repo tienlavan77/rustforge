@@ -498,3 +498,39 @@ Remote status and limits:
 - The workflow uses a dedicated service database per CI job, which is isolated for that run; it does not create a second disposable schema inside the job. This limitation is recorded rather than overstated.
 - Process, fixture-root, journal and receipt cleanup are exercised by the serial test suites, while the workflow artifact contains only redacted diagnostics on failure.
 - Phase 4 remains **LOCAL ACCEPTED — chờ Remote CI** until this workflow runs successfully for the exact pushed SHA and its required coverage is reviewed.
+
+## Revision 15 — Remote Phase 4 workflow passed on exact SHA
+
+Status: **COMPLETED / ACCEPTED** for the Phase 4 local-plus-remote gate.
+
+Remote evidence:
+
+- Commit SHA: `05217372331070819250c64b727f190a0bb1eb71`.
+- Workflow: `ForgeRust Phase 4 Edit Workspace and Publication Gate`.
+- Run ID: `48700408441`.
+- Run URL: https://github.com/tienlavan77/rustforge/actions/runs/48700408441
+- Conclusion: **success**.
+- Required Phase 4 job: **success**.
+- MariaDB 11.8 readiness and MariaDB client utilities, including `mariadb-dump`: **PASS**.
+
+Remote coverage:
+
+- Format, all-target check, diff check and ordinary clippy passed.
+- `workspace_transaction`: **9 passed**.
+- Regression targets (`mcp_cli_tools_local_mutation`, `projects_api`, `search_api`, `search_benchmark`): **24 passed**.
+- Phase 4 targets (`code_grep`, `mcp_stdio`, `edit_workspace`, `worker_watcher`, `search_code`): **48 passed**.
+- Full serial all-target command: **success**, with no failed tests. The explicitly ignored `graph_reconciliation::migration_up_down_and_atomic_retry` remains listed separately and is not counted as a pass.
+- The workflow propagated `FORGERUST_DATABASE_URL` to subprocess tests and installed the dump utility required by `mcp_disaster_recovery`.
+
+Cleanup and evidence handling:
+
+- MariaDB service and test job cleanup completed under GitHub Actions teardown.
+- Failure diagnostics are configured to be redacted before artifact publication; this successful run required no failure artifact.
+- No credentials, JWT values, staged bytes or raw sensitive responses were copied into this report.
+
+Remote limitations:
+
+- The workflow uses an isolated MariaDB service database per job rather than creating a second disposable schema inside the job; this remains explicitly recorded.
+- Strict clippy with `-D warnings` remains outside the repository's ordinary CI policy and is not claimed as a pass.
+
+Phase 4 is **COMPLETED / ACCEPTED** for the implemented scope: fresh owned-disposable local acceptance and the required Phase 4 remote workflow pass on validated source. The ignored migration test and strict-clippy policy limitation remain explicit non-gates.
