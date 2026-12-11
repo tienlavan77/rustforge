@@ -157,5 +157,84 @@ Revision 1 triển khai bounded reader qua FileService/overlay và MCP stdio, gh
 - Không claim đã gọi tool từ Codex project webshop/2343; không có nghiệm thu TTY/UI external hay Remote CI mới.
 - Hoàn tất phần tài liệu được yêu cầu; không cần build/cài lại CLI vì runtime không đổi. Không commit/push Git.
 
+## Git delivery — `add read file` (2026-12-11)
 
+### Tóm tắt trước khi bổ sung
 
+Revision 1–4 đã hoàn tất phạm vi local implementation/hướng dẫn như báo cáo trên. Validation và smoke là bằng chứng của từng lượt; vẫn chưa có Remote CI hoặc nghiệm thu UI external mới. Các dòng “không commit/push” phía trên mô tả thời điểm thực hiện từng revision; mục này ghi nhận thao tác Git sau đó theo yêu cầu người dùng.
+
+### Kết quả commit và push
+
+- Commit: `271f1598c58f64b8221877853f5277c8d761fcfb`.
+- Message: `add read file`.
+- Branch: `ci/phase3-search-validation`.
+- Remote: `origin` — `tienlavan77/rustforge`.
+- `git push origin ci/phase3-search-validation`: thành công, remote chuyển từ `76b2e50` sang `271f159`.
+- Đối chiếu sau push: HEAD và `origin/ci/phase3-search-validation` cùng SHA ở trên.
+- Commit chứa 32 file: file_read, MCP wiring, test, tài liệu, renderer terminal và bản sửa khóa metadata/worker đã thực hiện trong phiên.
+- Không đưa journal runtime `.forgerust/edit-transactions/` vào Git.
+- Không chạy thêm test hoặc claim GitHub Actions PASS từ kết quả push. Remote CI cho SHA này chưa được xác minh.
+- Mục báo cáo Git này được ghi sau commit `271f159`, vì vậy không nằm trong chính commit đó; chưa commit/push phần bổ sung này.
+
+## Revision 5 — Hướng dẫn vận hành sau tích hợp (2026-12-11)
+
+Trạng thái: **COMPLETED cho phạm vi tài liệu vận hành Revision 5**. Revision 5 chỉ hướng dẫn sử dụng runtime hiện có; không mở rộng API, quyền MCP hoặc renderer host.
+
+### Tóm tắt báo cáo trước khi bổ sung
+
+Revision 1–4 đã ghi implementation bounded reader, MCP stdio, overlay, hướng dẫn project/Codex và giới hạn HTTP/global, Remote CI, external UI. Commit `271f159` đã push thành công nhưng chưa có GitHub Actions evidence. Các smoke trước chạy project ForgeRust 10, không được suy ra cho webshop/2343. Giữ nguyên tất cả lịch sử và số liệu trước đó.
+
+### Công việc mới
+
+- Đọc `docs/read-file/revision-5.md` và đối chiếu guide/report với CLI, MCP client settings, tool contract và renderer demo.
+- Cập nhật [guide.md](guide.md) với vận hành sau tích hợp: chạy status/doctor tại đúng project root; xác minh project-local/enabled/binary; restart Codex sau khi đổi cấu hình/binary; gọi range nhỏ trước; đọc tiếp bằng `next_line`; đối chiếu `source`/`sha256`; workflow staged và xử lý terminal output.
+- Ghi rõ `status`/`doctor` không thay thế một lần gọi `file_read` thành công; viewer demo không phải Codex/Claude UI và không đọc file thật.
+- Không sửa runtime Rust, schema, policy, database hoặc worker. Không dùng direct filesystem cho tài liệu project.
+
+### Validation mới
+
+| Kiểm tra | Kết quả |
+| --- | --- |
+| `forgerust --version` | PASS: `forgerust 1.0.0` |
+| `forgerust mcp client status --client codex --json` | PASS: project 10, `.codex/config.toml`, `project_local`, `enabled` |
+| `forgerust mcp client doctor --client codex` | PASS: `codex: enabled` |
+| `cargo build --example tool_preview` | PASS; chỉ có warning dead_code hiện hữu |
+| `cargo run --example tool_preview -- --receiving` | PASS; trả trạng thái `Đang nhận nội dung`, process exit 0 |
+| `cargo run --example tool_preview -- --machine` | PASS; machine output không có presentation payload |
+| `python3 scripts/test-tool-preview.py` | PASS: PTY keys/scroll/resize/diff/confirm/stale/stream/exit; non-TTY/machine isolation |
+
+Không chạy lại unit/integration/full all-target cho Revision 5 vì revision chỉ sửa tài liệu; số liệu các revision trước không được tính là test mới. Không chạy status/doctor trong root webshop hoặc project 2343, nên không claim cấu hình của các project đó. Không có Remote CI mới và không claim UI Codex/Claude live.
+
+### Giới hạn nghiệm thu
+
+- Hướng dẫn vận hành Revision 5 hoàn tất cục bộ.
+- Runtime file_read, API contract và quyền không đổi.
+- HTTP/global vẫn ẩn `file_read`; external host renderer chưa nghiệm thu.
+- Không commit/push phần report/guide Revision 5 trong lượt này.
+
+## Revision 5 — Bổ sung bằng chứng Codex host và Remote CI (2026-12-11)
+
+### Tóm tắt trước khi bổ sung
+
+Revision 1–5 đã hoàn tất implementation/hướng dẫn local cho bounded `file_read`, project-local MCP stdio, overlay, checksum/continuation và renderer demo. Commit `271f1598c58f64b8221877853f5277c8d761fcfb` đã push; trước lượt này report chưa có Remote CI evidence. Các smoke file-read trước chạy bằng binary project 10, không đại diện cho webshop/2343. External Codex/Claude UI chưa được claim.
+
+### Kiểm tra trực tiếp trong lượt này
+
+- Khởi chạy `/home/tienlavan/.local/bin/forgerust mcp-server --project-id 10` và thực hiện MCP `initialize` với protocol `2025-06-18`: process exit 0, initialize thành công.
+- Gọi `tools/list` từ cùng MCP stdio process: catalog trả `file_read` cùng các tool project-bound khác. Đây là bằng chứng server catalog/runtime, không phải bằng chứng renderer UI.
+- Phiên Codex hiện tại có MCP ForgeRust bound cho code/edit/skills tools nhưng không expose namespace gọi `file_read` trực tiếp trong host tool list. Vì vậy không claim đã gọi `file_read` qua một API nội bộ của Codex hoặc đã quan sát nút expand/collapse trong UI. Đây là giới hạn host, không phải lỗi `file_read` server.
+
+### Remote CI của đúng SHA
+
+- Phase 4 Edit Workspace and Publication Gate: **PASS** — run [48732704145](https://github.com/tienlavan77/rustforge/actions/runs/48732704145), job `149805638680`, SHA `271f1598c58f64b8221877853f5277c8d761fcfb`; serial validation completed successfully.
+- Phase 3 Search Validation: **FAIL** — run [48732704153](https://github.com/tienlavan77/rustforge/actions/runs/48732704153), job `149805638861`, cùng SHA. Log cho biết các suite chính liên quan worker/watcher/tool display pass, nhưng hai target fail là `mcp_disaster_recovery` và `skill_search`; workflow kết thúc exit 101. Failure này không được gán cho `file_read` nếu chưa có test evidence như vậy.
+- Do có một workflow failure trên cùng SHA, không được gọi full all-target Remote CI là PASS. Phase 4 workflow PASS chỉ là evidence riêng của workflow đó.
+
+### Acceptance status
+
+- `file_read` server catalog/runtime: **VERIFIED** qua MCP stdio `initialize`/`tools/list`.
+- Remote CI Phase 4: **PASS** cho workflow riêng.
+- Remote CI aggregate trên SHA: **PARTIAL/NOT PASS** vì Phase 3 workflow fail ở `mcp_disaster_recovery` và `skill_search`.
+- Codex MCP connection: **server configuration/runtime visible**, nhưng direct host tool invocation/UI renderer evidence **NOT VERIFIED** trong phiên này vì namespace `file_read` không được host expose.
+- Claude UI, live expand/collapse trong Codex, và `file_read → host renderer` adapter: **NOT VERIFIED**.
+- Không sửa runtime trong lượt xác minh này, không commit/push report bổ sung; Remote CI evidence chỉ tham chiếu commit đã push.

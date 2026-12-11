@@ -1,9 +1,18 @@
+//! Route CLI operations to their shared command handlers and report safe failures.
+//! Điều phối thao tác CLI tới handler dùng chung và báo lỗi an toàn.
+
 use crate::cli::command::CliCommand;
 
 /// Dispatch CLI commands to their handlers.
 /// Phân phối command CLI tới handler tương ứng.
 pub async fn dispatch(command: CliCommand) {
     match command {
+        CliCommand::Agent { command } => {
+            if let Err(error) = crate::cli::commands::agent::execute(command).await {
+                eprintln!("Agent command failed: {error}");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Project { command } => {
             if let Err(error) = crate::cli::commands::project::execute(command).await {
                 eprintln!("Project command failed: {error}");

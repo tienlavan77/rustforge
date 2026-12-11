@@ -118,6 +118,41 @@ cargo test --test file_read -- --test-threads=1
 cargo test --test mcp_stdio --test edit_workspace --test code_grep --test tool_display -- --test-threads=1
 ```
 
+## Vận hành sau khi tích hợp — Revision 5
+
+Luôn chạy từ root của đúng project cần đọc:
+
+```bash
+cd /duong/dan/webshop
+forgerust mcp client status --client codex --json
+forgerust mcp client doctor --client codex
+```
+
+Kiểm tra `project_id`, `settings=project_local`, `status=enabled` và command trỏ đúng binary ForgeRust. `status`/`doctor` chỉ xác nhận cấu hình; gọi `file_read` thật mới xác nhận runtime. Sau khi cài hoặc thay binary, thoát rồi mở lại Codex từ cùng root và kiểm tra `/mcp`.
+
+Request an toàn nên bắt đầu bằng range nhỏ:
+
+```json
+{"path":"src/main.rs","start_line":1,"end_line":15,"max_bytes":4096,"include_line_numbers":false}
+```
+
+Khi `truncated=true`, dùng `next_line`; nếu giới hạn byte cắt giữa dòng, đọc lại dòng đó với `max_bytes` cao hơn. Đối chiếu `source` và `sha256` trước khi ghép các đoạn. Không gửi `next_byte_offset` vào request; hiện chưa có byte-pagination input.
+
+Workflow staged:
+
+```text
+edit_begin → write_file / edit_file / apply_patch → file_read → edit_diff → approval → edit_commit
+```
+
+Nếu terminal in dài, đó là presentation của Codex/Claude; MCP vẫn trả bounded JSON. `cargo run --example tool_preview` chỉ là viewer fixture độc lập, không nối vào UI host và không đọc `file_read` thật. Các lệnh kiểm tra viewer:
+
+```bash
+cargo build --example tool_preview
+cargo run --example tool_preview -- --receiving
+cargo run --example tool_preview -- --machine
+python3 scripts/test-tool-preview.py
+```
+
 ## Phạm vi bằng chứng — Revision 4
 
 Các kiểm tra status/doctor và hai đoạn đọc tiếp trong Revision 3 được chạy tại ForgeRust project 10, không phải webshop. Không dùng kết quả đó để xác nhận cấu hình hay tool của project khác. Demo đã chạy non-TTY; tương tác TTY mới và luồng `file_read → renderer` thật trong Codex/Claude chưa được nghiệm thu.

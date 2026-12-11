@@ -620,6 +620,7 @@ dependencies = [
  "hyper-util",
  "ignore",
  "jsonwebtoken",
+ "libc",
  "notify",
  "proc-macro2",
  "quote",

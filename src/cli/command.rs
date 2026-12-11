@@ -14,6 +14,12 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Run one bounded ACP prompt through a fixed Codex or Claude adapter.
+    /// Chạy một prompt ACP bounded qua adapter Codex hoặc Claude cố định.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Run the local MCP stdio server for the trusted project context.
     /// Chạy MCP stdio server cục bộ với project context đáng tin cậy.
     #[command(
@@ -79,6 +85,22 @@ pub enum CliCommand {
 
     /// Display application version.
     Version,
+}
+
+/// Direct ACP agent operations; adapter executable is selected by backend policy.
+/// Các thao tác ACP direct; executable adapter được chọn theo policy backend.
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// Start one session, stream text, then clean up the adapter process.
+    /// Mở một session, stream text rồi dọn process adapter.
+    Run {
+        #[arg(long, value_parser = ["codex", "claude"])]
+        backend: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
 }
 
 /// Persistent MCP administration commands shared with the HTTP control plane.

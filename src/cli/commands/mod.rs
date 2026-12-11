@@ -1,3 +1,7 @@
+//! CLI command handlers for local operations, workers and agent sessions.
+//! Các handler CLI cho thao tác local, worker và session agent.
+
+pub mod agent;
 pub mod git;
 pub mod install_bin;
 pub mod mcp;
