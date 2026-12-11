@@ -40,6 +40,7 @@ jobs:
           --health-retries=20
     env:
       DATABASE_URL: mysql://root:root@127.0.0.1:3306/forgerust_test
+      FORGERUST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/forgerust_test
       AUTH_JWT_SECRET: phase3-ci-secret-at-least-32-characters
       AUTH_JWT_ISSUER: ForgeRust
       AUTH_JWT_AUDIENCE: ForgeRust%20API
