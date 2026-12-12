@@ -2,6 +2,8 @@
 //! MCP stdio server cục bộ cho discovery và load skill đáng tin cậy.
 
 pub mod admin;
+pub mod agent_edits;
+pub mod agent_session;
 pub mod audit;
 mod backup;
 pub mod error;

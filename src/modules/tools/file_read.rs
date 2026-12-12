@@ -1,9 +1,12 @@
 //! Bounded project file excerpts from immutable overlay or FileService snapshots, without index/cache access.
 //! Excerpt file project bounded từ snapshot overlay hoặc FileService, không truy cập index/cache.
 
+use std::io::{self, Read};
+
 use super::edit_overlay::{EditWorkspace, StagedEntry, validate_stage_path};
-use crate::modules::files::{checksum, error::FileServiceError, path_policy, service::FileService};
+use crate::modules::files::{error::FileServiceError, path_policy, service::FileService};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const MAX_LINES: u32 = 500;
 pub const MAX_BYTES: usize = 65_536;
@@ -118,82 +121,115 @@ pub async fn read(
     let snapshot = workspace
         .checked_snapshot(project_id, workspace_id)
         .map_err(|_| FileReadError("workspace_context_mismatch"))?;
-    let (bytes, source) = match snapshot.entries.get(&path) {
-        Some(StagedEntry::Deleted { .. }) => return Err(FileReadError("file_not_found")),
+    let numbered = request.include_line_numbers;
+    match snapshot.entries.get(&path) {
+        Some(StagedEntry::Deleted { .. }) => Err(FileReadError("file_not_found")),
         Some(StagedEntry::Modified { content, .. } | StagedEntry::Created { content, .. }) => {
-            if content.len() > MAX_FILE_BYTES {
-                return Err(FileReadError("file_too_large"));
-            }
-            (content.to_vec(), "staged")
+            excerpt(
+                &path,
+                &mut content.as_ref(),
+                "staged",
+                start,
+                end,
+                limit,
+                numbered,
+            )
         }
-        None => (
+        None => {
+            let response_path = path.clone();
             files
-                .read_source_snapshot(project_id, &path, MAX_FILE_BYTES)
-                .await?,
-            "disk",
-        ),
-    };
-    excerpt(
-        &path,
-        &bytes,
-        source,
-        start,
-        end,
-        limit,
-        request.include_line_numbers,
-    )
+                .inspect_source_snapshot(project_id, &path, MAX_FILE_BYTES, move |reader| {
+                    excerpt(&response_path, reader, "disk", start, end, limit, numbered)
+                })
+                .await?
+        }
+    }
 }
 
-/// Extract UTF-8-safe bytes from one immutable bounded snapshot and expose explicit continuation.
-/// Trích byte UTF-8 an toàn từ snapshot bất biến bounded và trả continuation tường minh.
+/// Collect the requested range and stream the checksum and line count in fixed-size chunks.
+/// Chỉ giữ khoảng dòng yêu cầu, tính checksum và đếm dòng theo chunk kích thước cố định.
 fn excerpt(
     path: &str,
-    bytes: &[u8],
+    reader: &mut dyn Read,
     source: &'static str,
     start: u32,
     end: u32,
     limit: usize,
     numbered: bool,
 ) -> Result<FileReadResponse, FileReadError> {
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(FileReadError("file_too_large"));
+    let mut hash = Sha256::new();
+    let mut scanned = 0;
+    let mut buffer = [0; 8192];
+    let mut carry = 0;
+    let mut total = 0;
+    let mut in_line = false;
+    let mut content = String::new();
+    let mut returned_end = 0;
+    let mut returned_offset = 0;
+    let mut next_line = None;
+    let mut next_byte_offset = None;
+    loop {
+        let count = match reader.read(&mut buffer[carry..]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FileServiceError::from(error).into()),
+        };
+        if count == 0 {
+            if carry != 0 {
+                return Err(FileReadError("unsupported_source"));
+            }
+            break;
+        }
+        scanned += count;
+        if scanned > MAX_FILE_BYTES {
+            return Err(FileReadError("file_too_large"));
+        }
+        let filled = carry + count;
+        hash.update(&buffer[carry..filled]);
+        let valid = match std::str::from_utf8(&buffer[..filled]) {
+            Ok(_) => filled,
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return Err(FileReadError("unsupported_source")),
+        };
+        let text = std::str::from_utf8(&buffer[..valid]).expect("validated UTF-8 prefix");
+        if text.contains('\0') {
+            return Err(FileReadError("unsupported_source"));
+        }
+        let chunk_start = scanned - filled;
+        let mut part_offset = chunk_start;
+        for part in text.split_inclusive('\n') {
+            let line = total + 1;
+            if (start..=end).contains(&line) && next_line.is_none() {
+                let mut take = (limit - content.len()).min(part.len());
+                while !part.is_char_boundary(take) {
+                    take -= 1;
+                }
+                content.push_str(&part[..take]);
+                if take > 0 {
+                    returned_end = line;
+                    returned_offset = part_offset + take;
+                }
+                if take < part.len() {
+                    next_line = Some(line);
+                    next_byte_offset = Some(part_offset + take);
+                }
+            }
+            in_line = !part.ends_with('\n');
+            part_offset += part.len();
+            if !in_line {
+                total += 1;
+            }
+        }
+        buffer.copy_within(valid..filled, 0);
+        carry = filled - valid;
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| FileReadError("unsupported_source"))?;
-    if text.contains('\0') {
-        return Err(FileReadError("unsupported_source"));
-    }
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let total = lines.len() as u32;
+    total += u32::from(in_line);
     if total > 0 && start > total {
         return Err(FileReadError("invalid_range"));
     }
-    let mut content = String::new();
-    let mut returned_end = 0;
-    let mut next_line = None;
-    let mut next_byte_offset = None;
-    for (offset, line) in lines
-        .iter()
-        .enumerate()
-        .skip(start.saturating_sub(1) as usize)
-        .take((end - start + 1) as usize)
-    {
-        let remaining = limit - content.len();
-        let mut take = remaining.min(line.len());
-        while !line.is_char_boundary(take) {
-            take -= 1;
-        }
-        content.push_str(&line[..take]);
-        if take > 0 {
-            returned_end = offset as u32 + 1;
-        }
-        if take < line.len() {
-            next_line = Some(offset as u32 + 1);
-            next_byte_offset = Some(take);
-            break;
-        }
-    }
     if next_line.is_none() && returned_end > 0 && returned_end < total {
         next_line = Some(returned_end + 1);
+        next_byte_offset = Some(returned_offset);
     }
     let numbered_content = numbered.then(|| {
         content
@@ -204,11 +240,11 @@ fn excerpt(
     });
     Ok(FileReadResponse {
         path: path.into(),
-        start_line: if total == 0 { 0 } else { start },
+        start_line: if content.is_empty() { 0 } else { start },
         end_line: returned_end,
         bytes_returned: content.len(),
         content,
-        sha256: checksum::calculate(bytes),
+        sha256: format!("sha256:{:x}", hash.finalize()),
         source,
         truncated: next_line.is_some(),
         total_lines: total,
@@ -221,13 +257,14 @@ fn excerpt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::files::checksum;
     /// Cover LF/CRLF, empty, Unicode, exact limits and partial-line continuation.
     /// Kiểm tra LF/CRLF, rỗng, Unicode, giới hạn chính xác và continuation giữa dòng.
     #[test]
     fn file_read_excerpt_matrix() {
         let r = excerpt(
             "a.md",
-            "a\r\n界😀\nlast".as_bytes(),
+            &mut "a\r\n界😀\nlast".as_bytes(),
             "disk",
             2,
             2,
@@ -239,22 +276,129 @@ mod tests {
         assert_eq!(r.total_lines, 3);
         assert_eq!(r.next_line, Some(3));
         assert_eq!(r.numbered_content.as_deref(), Some("2: 界😀\n"));
-        let r = excerpt("a", "界😀".as_bytes(), "staged", 1, 80, 4, false).unwrap();
+        let r = excerpt("a", &mut "界😀".as_bytes(), "staged", 1, 80, 4, false).unwrap();
         assert_eq!(r.content, "界");
         assert_eq!(r.next_byte_offset, Some(3));
         assert_eq!(r.sha256, checksum::calculate("界😀".as_bytes()));
         assert_eq!(
-            excerpt("a", b"", "disk", 1, 80, 10, false)
+            excerpt("a", &mut b"".as_slice(), "disk", 1, 80, 10, false)
                 .unwrap()
                 .total_lines,
             0
         );
         assert_eq!(
-            excerpt("a", b"x\n", "disk", 1, 80, 10, false)
+            excerpt("a", &mut b"x\n".as_slice(), "disk", 1, 80, 10, false)
                 .unwrap()
                 .total_lines,
             1
         );
-        assert!(excerpt("a", &[255], "disk", 1, 80, 10, false).is_err());
+        assert!(excerpt("a", &mut [255].as_slice(), "disk", 1, 80, 10, false).is_err());
+    }
+
+    /// Exercise bounded streaming across Unicode/LF/CRLF boundaries and absolute continuations.
+    /// Kiểm tra streaming bounded qua Unicode/LF/CRLF và offset tiếp tục tuyệt đối.
+    #[test]
+    fn file_read_streaming_matrix() {
+        for padding in 8188..=8193 {
+            for unicode in ["é", "界", "😀"] {
+                let input = format!("{}{}\r\nsecond\nlast", "a".repeat(padding), unicode);
+                for (start, end, expected) in [
+                    (1, 1, &input[..padding + unicode.len() + 2]),
+                    (2, 2, "second\n"),
+                    (3, 3, "last"),
+                ] {
+                    let result = excerpt(
+                        "x",
+                        &mut input.as_bytes(),
+                        "disk",
+                        start,
+                        end,
+                        MAX_BYTES,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(result.content, expected);
+                    assert_eq!(result.bytes_returned, expected.len());
+                    assert_eq!(result.sha256, checksum::calculate(input.as_bytes()));
+                    assert_eq!(result.total_lines, 3);
+                    assert_eq!(result.next_line, (end < 3).then_some(end + 1));
+                    let offset = if end == 1 {
+                        padding + unicode.len() + 2
+                    } else {
+                        padding + unicode.len() + 9
+                    };
+                    assert_eq!(result.next_byte_offset, (end < 3).then_some(offset));
+                }
+            }
+        }
+        let long = format!("prefix\n{}😀\r\ntail", "a".repeat(32761));
+        let cut = excerpt("x", &mut long.as_bytes(), "disk", 2, 2, 32762, false).unwrap();
+        assert_eq!(cut.content, "a".repeat(32761));
+        assert_eq!(cut.next_line, Some(2));
+        assert_eq!(cut.next_byte_offset, Some(7 + 32761));
+        assert_eq!(cut.total_lines, 3);
+        assert_eq!(cut.sha256, checksum::calculate(long.as_bytes()));
+        let tiny = excerpt("x", &mut "head\n😀tail".as_bytes(), "disk", 2, 2, 1, false).unwrap();
+        assert!(tiny.content.is_empty());
+        assert_eq!((tiny.start_line, tiny.end_line), (0, 0));
+        assert_eq!(tiny.next_line, Some(2));
+        assert_eq!(tiny.next_byte_offset, Some(5));
+        let empty = excerpt("x", &mut b"".as_slice(), "disk", 1, 80, 1, true).unwrap();
+        assert_eq!(
+            (empty.start_line, empty.end_line, empty.total_lines),
+            (0, 0, 0)
+        );
+        assert!(!empty.truncated);
+        assert_eq!(empty.next_byte_offset, None);
+        assert_eq!(
+            excerpt("x", &mut b"a\n".as_slice(), "disk", 2, 3, 5, false)
+                .unwrap_err()
+                .0,
+            "invalid_range"
+        );
+        for suffix in [vec![0xff], vec![0xf0, 0x9f], vec![0]] {
+            let mut bytes = b"valid\n".repeat(5000);
+            bytes.extend(suffix);
+            assert_eq!(
+                excerpt("x", &mut bytes.as_slice(), "disk", 1, 1, 1, false)
+                    .unwrap_err()
+                    .0,
+                "unsupported_source"
+            );
+        }
+        let too_large = vec![b'a'; MAX_FILE_BYTES + 1];
+        assert_eq!(
+            excerpt("x", &mut too_large.as_slice(), "disk", 1, 1, 1, false)
+                .unwrap_err()
+                .0,
+            "file_too_large"
+        );
+    }
+
+    /// Keep UTF-8 and continuation offsets correct across disk-sized chunk boundaries.
+    /// Giữ đúng UTF-8 và offset tiếp tục khi vượt qua ranh giới chunk đọc đĩa.
+    #[test]
+    fn file_read_chunk_boundaries() {
+        let input = format!("{}界\r\nrequested\ntail", "a".repeat(8191));
+        let read = |start, end, limit| {
+            excerpt("a", &mut input.as_bytes(), "disk", start, end, limit, false).unwrap()
+        };
+        let page = read(2, 2, MAX_BYTES);
+        assert_eq!(page.content, "requested\n");
+        assert_eq!(page.total_lines, 3);
+        assert_eq!(page.next_line, Some(3));
+        assert_eq!(page.sha256, checksum::calculate(input.as_bytes()));
+        let partial = read(1, 1, 8192);
+        assert_eq!(partial.bytes_returned, 8191);
+        assert_eq!(partial.next_byte_offset, Some(8191));
+        assert_eq!(partial.next_line, Some(1));
+        let mut invalid = b"first\nsecond\n".to_vec();
+        invalid.extend([0xf0, 0x9f]);
+        assert_eq!(
+            excerpt("a", &mut invalid.as_slice(), "disk", 1, 1, MAX_BYTES, false)
+                .unwrap_err()
+                .0,
+            "unsupported_source"
+        );
     }
 }

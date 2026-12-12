@@ -2,6 +2,7 @@
 //! Các handler CLI cho thao tác local, worker và session agent.
 
 pub mod agent;
+pub mod agent_runner;
 pub mod git;
 pub mod install_bin;
 pub mod mcp;

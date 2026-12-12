@@ -248,6 +248,189 @@ pub async fn run_stdio(pool: MySqlPool, project_id: Option<u64>) -> io::Result<(
     Ok(())
 }
 
+/// Create an ACP-owned reader session from the persisted registry and project policy.
+/// Tạo session đọc thuộc ACP từ registry persistent và policy project.
+pub(super) async fn agent_reader_session(
+    pool: &MySqlPool,
+    project_id: u64,
+) -> io::Result<(ToolRegistry, Session)> {
+    agent_profile_session(pool, project_id, false).await
+}
+
+/// Build an ACP profile from the existing registry with an optional session-owned overlay.
+/// Dựng profile ACP từ registry hiện có với overlay thuộc session tùy chọn.
+pub(super) async fn agent_profile_session(
+    pool: &MySqlPool,
+    project_id: u64,
+    staged: bool,
+) -> io::Result<(ToolRegistry, Session)> {
+    let metadata = crate::modules::files::service::FileService::new(pool.clone())
+        .read_project_metadata(project_id)
+        .await
+        .map_err(|_| io::Error::other("MCP project identity unavailable"))?;
+    let identity: Value = serde_json::from_slice(&metadata.content)
+        .map_err(|_| io::Error::other("MCP project identity invalid"))?;
+    let root: Option<String> = sqlx::query_scalar("SELECT root_path FROM projects WHERE id=?")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| io::Error::other("MCP project lookup unavailable"))?;
+    if identity["id"].as_u64() != Some(project_id)
+        || identity["root_path"].as_str() != root.as_deref()
+    {
+        return Err(io::Error::other("MCP project identity mismatch"));
+    }
+    let (revision, definitions, _) = super::persistence::initialize(pool)
+        .await
+        .map_err(|_| io::Error::other("MCP registry unavailable"))?;
+    let registry = ToolRegistry::new()
+        .project(revision, definitions)
+        .map_err(|_| io::Error::other("MCP registry invalid"))?;
+    let visible = super::persistence::stdio_visible_names(pool, Some(project_id))
+        .await
+        .map_err(|_| io::Error::other("MCP policy unavailable"))?;
+    let mut session = Session::new(Some(project_id), &registry);
+    session.snapshot.tools.retain(|name, _| {
+        visible.contains(name)
+            && matches!(
+                name.as_str(),
+                "file_read" | "code_read" | "code_search" | "code_grep"
+            )
+            || (visible.contains(name)
+                && staged
+                && matches!(
+                    name.as_str(),
+                    "edit_begin"
+                        | "edit_status"
+                        | "edit_diff"
+                        | "edit_file"
+                        | "write_file"
+                        | "delete_file"
+                        | "apply_patch"
+                ))
+    });
+    if staged {
+        let id = session.edit_workspace.begin(project_id);
+        session
+            .bind_workspace(id)
+            .map_err(|_| io::Error::other("workspace_unavailable"))?;
+    }
+    Ok((registry, session))
+}
+
+/// Expose only trusted session-owned edit state to the host controller.
+/// Chỉ cấp trạng thái edit thuộc session tin cậy cho controller host.
+pub(super) fn agent_workspace(session: &Session) -> (Arc<EditWorkspace>, Option<String>) {
+    (
+        session.edit_workspace.clone(),
+        session.active_workspace_id.clone(),
+    )
+}
+
+/// Dispatch ACP-owned transport through the existing registry admission and tool boundary.
+/// Dispatch transport thuộc ACP qua admission registry và boundary tool hiện có.
+pub(super) async fn agent_reader_request(
+    pool: &MySqlPool,
+    registry: &ToolRegistry,
+    session: &mut Session,
+    request: &Value,
+) -> Option<Value> {
+    if request["method"] == "tools/call" {
+        let arguments = &request["params"]["arguments"];
+        let denied = [
+            "project_id",
+            "root",
+            "root_path",
+            "workspace_id",
+            "transaction_id",
+            "executable",
+            "command",
+            "endpoint",
+            "mcpServers",
+            "approval",
+            "api_key",
+            "auth_header",
+            "provider_credential",
+        ];
+        if denied.iter().any(|name| arguments.get(name).is_some()) {
+            return Some(error(
+                request["id"].clone(),
+                -32602,
+                "scope_override_denied",
+            ));
+        }
+        if serde_json::to_vec(arguments).map_or(true, |bytes| bytes.len() > 32 * 1024) {
+            return Some(error(
+                request["id"].clone(),
+                -32602,
+                "argument_limit_exceeded",
+            ));
+        }
+    }
+    if request["method"] == "tools/call" {
+        let name = request["params"]["name"].as_str().unwrap_or("");
+        if matches!(
+            name,
+            "edit_begin"
+                | "edit_status"
+                | "edit_diff"
+                | "edit_file"
+                | "write_file"
+                | "delete_file"
+                | "apply_patch"
+                | "edit_commit"
+                | "edit_discard"
+        ) && !session.snapshot.tools.contains_key(name)
+        {
+            return Some(error(request["id"].clone(), -32000, "capability_denied"));
+        }
+        if name == "edit_begin" && session.snapshot.tools.contains_key(name) {
+            if let Err((code, kind)) = admit_tool(registry, session, &request["params"]) {
+                return Some(error(request["id"].clone(), code, kind));
+            }
+            if let (Some(project), Some(id)) = (session.project_id, session.workspace_id()) {
+                return Some(match session.edit_workspace.status(project, id) {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(value) => success(
+                            request["id"].clone(),
+                            json!({
+                                "content":[{"type":"text","text":value.to_string()}],
+                                "structuredContent":value
+                            }),
+                        ),
+                        Err(_) => error(request["id"].clone(), -32603, "internal_error"),
+                    },
+                    Err(failure) => {
+                        let (code, kind) = edit_workspace_error(failure);
+                        error(request["id"].clone(), code, kind)
+                    }
+                });
+            }
+        }
+    }
+    let mut response = handle_request(pool, session, request, |session, params| {
+        admit_tool(registry, session, params)
+    })
+    .await;
+    if request["method"] == "tools/call"
+        && matches!(
+            request["params"]["name"].as_str(),
+            Some("write_file" | "edit_file" | "delete_file" | "apply_patch")
+        )
+    {
+        if let Some(result) = response.as_mut().and_then(|reply| reply.get_mut("result")) {
+            if let Some(value) = result
+                .get_mut("structuredContent")
+                .and_then(Value::as_object_mut)
+            {
+                value.insert("outcome".into(), json!("staged_success"));
+            }
+            result["content"][0]["text"] = json!(result["structuredContent"].to_string());
+        }
+    }
+    response
+}
+
 /// Apply a trusted test-only operator command from a side-channel file.
 /// Áp dụng lệnh operator chỉ dành cho test từ file side-channel.
 fn poll_test_operator(state: &mut McpServerState, session: &mut Session) {

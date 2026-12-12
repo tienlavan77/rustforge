@@ -393,12 +393,29 @@ impl FileService {
         relative: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FileServiceError> {
+        let Some(file) = Self::open_search_file(scope, relative, max_bytes)? else {
+            return Ok(None);
+        };
+        let mut content = Vec::new();
+        file.take(max_bytes as u64 + 1).read_to_end(&mut content)?;
+        if content.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(content))
+    }
+
+    /// Open a bounded regular file and verify confinement before reading bytes.
+    /// Mở file thường có giới hạn và xác minh phạm vi trước khi đọc byte.
+    pub(super) fn open_search_file(
+        scope: &SearchScope,
+        relative: &str,
+        max_bytes: usize,
+    ) -> Result<Option<fs::File>, FileServiceError> {
         let path = Self::search_resolve(&scope.project_root, relative)?;
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_file() || metadata.len() > max_bytes as u64 {
             return Ok(None);
         }
-        let mut content = Vec::new();
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(target_os = "linux")]
@@ -427,11 +444,7 @@ impl FileService {
                 return Err(FileServiceError::ProtectedPath(relative.into()));
             }
         }
-        file.take(max_bytes as u64 + 1).read_to_end(&mut content)?;
-        if content.len() > max_bytes {
-            return Ok(None);
-        }
-        Ok(Some(content))
+        Ok(Some(file))
     }
 }
 

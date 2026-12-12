@@ -1,5 +1,5 @@
-//! Read-only edit overlay contracts for tools that inspect staged project files.
-//! Hợp đồng overlay edit chỉ đọc cho các tool kiểm tra file project đã stage.
+//! Session-owned edit overlays with bounded staging and durable generation-checked commits.
+//! Overlay edit thuộc session với staging bounded và commit bền vững kiểm tra generation.
 
 use std::{
     collections::HashMap,
@@ -389,6 +389,31 @@ impl EditWorkspace {
         project_id: u64,
         id: &str,
     ) -> Result<WorkspaceCommit, EditWorkspaceError> {
+        self.commit_generation(files, project_id, id, None).await
+    }
+
+    /// Commit only the exact reviewed generation checked under the transition lock.
+    /// Chỉ commit generation đã duyệt được kiểm tra dưới lock chuyển trạng thái.
+    pub async fn commit_expected(
+        &self,
+        files: &FileService,
+        project_id: u64,
+        id: &str,
+        generation: u64,
+    ) -> Result<WorkspaceCommit, EditWorkspaceError> {
+        self.commit_generation(files, project_id, id, Some(generation))
+            .await
+    }
+
+    /// Freeze the approved generation atomically before durable filesystem I/O.
+    /// Đóng băng generation đã duyệt nguyên tử trước I/O filesystem bền vững.
+    async fn commit_generation(
+        &self,
+        files: &FileService,
+        project_id: u64,
+        id: &str,
+        expected: Option<u64>,
+    ) -> Result<WorkspaceCommit, EditWorkspaceError> {
         let (candidate, status) = {
             let mut guard = self
                 .workspaces
@@ -396,6 +421,9 @@ impl EditWorkspace {
                 .expect("edit workspace lock poisoned");
             let w = guard.get_mut(id).ok_or(EditWorkspaceError::NotFound)?;
             self.authorize(w, project_id)?;
+            if expected.is_some_and(|version| version != w.version) {
+                return Err(EditWorkspaceError::Conflict);
+            }
             w.state = WorkspaceState::Committing;
             (w.clone(), status_of(id, w))
         };
@@ -746,6 +774,48 @@ mod tests {
         let snapshot = store.checked_snapshot(10, Some(&id)).unwrap();
         assert!(snapshot.entries.contains_key("a.rs"));
         assert!(!snapshot.entries.contains_key("b.rs"));
+    }
+
+    /// Reject stale host approval generations before filesystem I/O or state transition.
+    /// Từ chối generation approval host cũ trước I/O filesystem hoặc chuyển trạng thái.
+    #[tokio::test]
+    async fn agent_commit_expected_rejects_stale_generation() {
+        let store = EditWorkspace::new();
+        let id = store.begin(10);
+        let mut candidate = store.candidate(10, &id).unwrap();
+        EditWorkspace::replace(&mut candidate, "a.rs".into(), None, Some(b"a".to_vec()));
+        store.publish(10, &id, candidate).unwrap();
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let files = FileService::new(pool);
+        assert!(matches!(
+            store.commit_expected(&files, 10, &id, 0).await,
+            Err(EditWorkspaceError::Conflict)
+        ));
+        assert_eq!(store.status(10, &id).unwrap().state, WorkspaceState::Active);
+    }
+
+    /// Enforce file-count, total-byte and per-file quotas without publishing a partial candidate.
+    /// Cưỡng chế quota số file, tổng bytes và từng file mà không publish candidate một phần.
+    #[test]
+    fn agent_overlay_quota_matrix() {
+        for (max_files, max_bytes, max_file_bytes) in [(1, 10, 10), (10, 1, 10), (10, 10, 1)] {
+            let mut store = EditWorkspace::new();
+            store.max_files = max_files;
+            store.max_bytes = max_bytes;
+            store.max_file_bytes = max_file_bytes;
+            let id = store.begin(10);
+            let before = store.status(10, &id).unwrap();
+            let mut candidate = store.candidate(10, &id).unwrap();
+            EditWorkspace::replace(&mut candidate, "a.rs".into(), None, Some(b"aa".to_vec()));
+            EditWorkspace::replace(&mut candidate, "b.rs".into(), None, Some(b"bb".to_vec()));
+            assert!(matches!(
+                store.publish(10, &id, candidate),
+                Err(EditWorkspaceError::QuotaExceeded)
+            ));
+            assert_eq!(store.status(10, &id).unwrap(), before);
+        }
     }
 
     /// Committing wins against discard, staging and TTL cleanup; immutable snapshots stay unchanged.

@@ -7,6 +7,15 @@ use crate::cli::command::CliCommand;
 /// Phân phối command CLI tới handler tương ứng.
 pub async fn dispatch(command: CliCommand) {
     match command {
+        CliCommand::AgentMcpBridge => {
+            if crate::modules::mcp::agent_session::run_bridge()
+                .await
+                .is_err()
+            {
+                eprintln!("MCP bridge session unavailable");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Agent { command } => {
             if let Err(error) = crate::cli::commands::agent::execute(command).await {
                 eprintln!("Agent command failed: {error}");

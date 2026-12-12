@@ -14,6 +14,10 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Proxy only the parent-issued ACP MCP session over stdio.
+    /// Chỉ proxy session MCP ACP do parent cấp qua stdio.
+    #[command(hide = true)]
+    AgentMcpBridge,
     /// Run one bounded ACP prompt through a fixed Codex or Claude adapter.
     /// Chạy một prompt ACP bounded qua adapter Codex hoặc Claude cố định.
     Agent {

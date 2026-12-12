@@ -35,6 +35,73 @@ impl Drop for AgentWorkspace {
 }
 
 impl FileService {
+    /// Read only the approved provider/model from an operator-selected bounded Codex profile.
+    /// Chỉ đọc provider/model đã duyệt từ profile Codex bounded do operator chọn.
+    pub(crate) fn agent_gateway_profile(path: &Path) -> io::Result<(String, String, String)> {
+        use std::io::Read;
+        if !path.is_absolute() {
+            return Err(io::Error::other("missing_auth_profile"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            return Err(io::Error::other("auth_profile_too_large"));
+        }
+        let profile: toml::Value = toml::from_str(
+            std::str::from_utf8(&bytes).map_err(|_| io::Error::other("auth_profile_invalid"))?,
+        )
+        .map_err(|_| io::Error::other("auth_profile_invalid"))?;
+        let provider = profile
+            .get("model_provider")
+            .and_then(toml::Value::as_str)
+            .and_then(|name| profile.get("model_providers")?.get(name))
+            .ok_or_else(|| io::Error::other("missing_auth_profile"))?;
+        let origin = provider
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| io::Error::other("missing_auth_profile"))?
+            .to_owned();
+        let key = provider
+            .get("experimental_bearer_token")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| std::env::var("CODEX_API_KEY").ok())
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .ok_or_else(|| io::Error::other("missing_auth_profile"))?;
+        let model = profile
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| io::Error::other("missing_auth_profile"))?
+            .to_owned();
+        Ok((origin, key, model))
+    }
+
+    /// Validate one operator-selected runtime directory without exposing arbitrary project reads.
+    /// Kiểm tra directory runtime do operator chọn, không mở quyền đọc project tùy ý.
+    pub(crate) fn agent_runtime_directory(path: &Path) -> io::Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("runner_runtime_invalid"));
+        }
+        let canonical = path.canonicalize()?;
+        if !canonical.is_dir() {
+            return Err(io::Error::other("runner_runtime_invalid"));
+        }
+        Ok(canonical)
+    }
+
+    /// Validate a trusted executable mount at the FileService bootstrap boundary.
+    /// Kiểm tra executable mount tin cậy tại boundary bootstrap FileService.
+    pub(crate) fn agent_runtime_executable(path: &Path) -> io::Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("runner_runtime_invalid"));
+        }
+        let canonical = path.canonicalize()?;
+        if !canonical.is_file() {
+            return Err(io::Error::other("runner_runtime_invalid"));
+        }
+        Ok(canonical)
+    }
+
     /// Create private scratch under repository-local .forgerust/tmp with symlinks rejected.
     /// Tạo scratch private trong .forgerust/tmp local và từ chối symlink.
     pub(crate) fn agent_workspace() -> io::Result<AgentWorkspace> {

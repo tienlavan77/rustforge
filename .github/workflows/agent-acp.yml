@@ -1,0 +1,68 @@
+name: ForgeRust ACP isolated runner
+on:
+  workflow_dispatch:
+  push:
+    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/agent-acp.yml']
+  pull_request:
+    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/agent-acp.yml']
+permissions:
+  contents: read
+jobs:
+  acp-local-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: fixture
+          MARIADB_DATABASE: acp_fixture
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      FORGERUST_DATABASE_URL: mysql://root:fixture@127.0.0.1:3306/acp_fixture
+      DATABASE_URL: mysql://root:fixture@127.0.0.1:3306/acp_fixture
+      FORGERUST_MCP_TEST_DATABASE_URL: mysql://root:fixture@127.0.0.1:3306/acp_fixture
+      FORGERUST_AUTH_JWT_SECRET: acp-ci-disposable-fixture-secret-32-characters
+      AUTH_JWT_SECRET: acp-ci-disposable-fixture-secret-32-characters
+      FORGERUST_APP_ENV: test
+      APP_ENV: test
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install namespace and database test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap python3 mariadb-client
+          # Runner VM only: enable unprivileged namespaces for the real boundary tests.
+          # Chỉ VM runner: bật namespace không đặc quyền cho test boundary thật.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Record exact checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "sha=$GITHUB_SHA"
+      - name: Validate formatting and all targets
+        run: |
+          cargo fmt --all --check
+          cargo check --locked --all-targets
+          git diff --check
+      - name: Run serial ACP and namespace contracts
+        run: |
+          cargo test --locked --lib agent -- --test-threads=1
+          cargo test --locked --test agent_acp -- --test-threads=1
+          cargo test --locked --test agent_mcp -- --test-threads=1
+          cargo test --locked --test file_read -- --test-threads=1
+      - name: Full serial regression
+        run: cargo test --locked --all-targets --no-fail-fast -- --test-threads=1
+      - name: Evidence scope
+        if: always()
+        run: |
+          echo "Local contract and namespace tests only."
+          echo "Provider live test intentionally ignored; no provider credential supplied."
+          echo "Migration isolation test needs its own fresh schema."

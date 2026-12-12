@@ -255,6 +255,38 @@ impl FileService {
         Ok(content)
     }
 
+    /// Inspect a no-follow source with bounded I/O and check its fingerprint after the read.
+    /// Đọc source no-follow với I/O giới hạn và kiểm tra fingerprint sau khi đọc.
+    pub(crate) async fn inspect_source_snapshot<T: Send + 'static>(
+        &self,
+        project_id: u64,
+        relative_path: &str,
+        max_bytes: usize,
+        inspect: impl FnOnce(&mut dyn Read) -> T + Send + 'static,
+    ) -> Result<T, FileServiceError> {
+        let guard = self.workspace_read_guard(project_id).await?;
+        let scope = self
+            .resolve_search_scope(project_id, Some(relative_path))
+            .await?;
+        if scope.normalized_prefix.as_deref() != Some(relative_path) {
+            return Err(FileServiceError::SymlinkOutsideProjectRoot);
+        }
+        let before = self.file_fingerprint(project_id, relative_path).await?;
+        let path = relative_path.to_owned();
+        let (result, _guard) = tokio::task::spawn_blocking(move || {
+            let file = Self::open_search_file(&scope, &path, max_bytes)?
+                .ok_or(FileServiceError::ReadLimitExceeded)?;
+            let result = inspect(&mut file.take((max_bytes as u64).saturating_add(1)));
+            Ok::<_, FileServiceError>((result, guard))
+        })
+        .await
+        .map_err(|error| FileServiceError::Filesystem(io::Error::other(error)))??;
+        if before != self.file_fingerprint(project_id, relative_path).await? {
+            return Err(FileServiceError::WorkspaceBusy);
+        }
+        Ok(result)
+    }
+
     /// Read a bounded file using the legacy project read contract.
     /// Đọc file bounded theo contract đọc project hiện hành.
     pub async fn read_file_bounded(
@@ -703,5 +735,84 @@ impl FileService {
         })();
         let _ = fs::remove_file(&temporary);
         result.map_err(FileServiceError::from)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// Mutate through FileService after a guarded read starts; never publish the stale snapshot.
+    /// Thay file qua FileService sau khi bắt đầu đọc có guard; không trả snapshot cũ.
+    #[tokio::test]
+    async fn file_read_snapshot_mutation_is_rejected() {
+        let settings = crate::config::Settings::from_env().unwrap();
+        let base =
+            std::env::var("FORGERUST_MCP_TEST_DATABASE_URL").unwrap_or(settings.database.url);
+        let owner = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect(&base)
+            .await
+            .unwrap();
+        let schema = format!("forgerust_mcp_test_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE `{schema}`"))
+            .execute(&owner)
+            .await
+            .unwrap();
+        let mut url = url::Url::parse(&base).unwrap();
+        url.set_path(&schema);
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect(url.as_str())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE projects (id BIGINT UNSIGNED PRIMARY KEY, root_path TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".forgerust/tmp")
+            .join(format!("snapshot-{}", Uuid::new_v4()));
+        sqlx::query("INSERT INTO projects(id,root_path) VALUES(1,?)")
+            .bind(root.to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let files = FileService::new(pool.clone());
+        files.create_project_root(1).await.unwrap();
+        files
+            .write_file(1, "sample.md", b"original\n", None)
+            .await
+            .unwrap();
+        let mutator = files.clone();
+        let scope = files
+            .resolve_search_scope(1, Some("sample.md"))
+            .await
+            .unwrap();
+        let result = files
+            .inspect_source_snapshot(1, "sample.md", 1024, move |reader| {
+                let mut bounded = [0; 9];
+                reader.read_exact(&mut bounded).unwrap();
+                // Simulate an external atomic replacement using the confined FileService helper.
+                // Mô phỏng thay file atomic bên ngoài bằng helper FileService đã giới hạn root.
+                let target = FileService::search_resolve(&scope.project_root, "sample.md").unwrap();
+                mutator
+                    .atomic_write(&target, b"replacement with different size\n")
+                    .unwrap();
+                bounded
+            })
+            .await;
+        let rejected = matches!(result, Err(FileServiceError::WorkspaceBusy));
+        files.remove_project_root(1).await.unwrap();
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE `{schema}`"))
+            .execute(&owner)
+            .await
+            .unwrap();
+        owner.close().await;
+        assert!(rejected, "changed snapshot must fail closed");
     }
 }
