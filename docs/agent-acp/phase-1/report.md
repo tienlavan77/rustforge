@@ -880,3 +880,53 @@ Code navigation/hậu kiểm dùng code_search → code_read cho supervised_boun
 - **External discovery trap/hooks/plugins full matrix, host UI approval, OS Ctrl-C và exhaustive live descendant accounting: NOT VERIFIED**.
 - **Remote CI exact source SHA: NOT RUN**, workflow đã chuẩn bị, cần authorization commit/push rồi run thực tế.
 - **Revision 10 và toàn Phase 1 vẫn PARTIAL**, đúng Definition of Done; không chuyển các gate còn thiếu sang Phase 2.
+
+## Revision 10 — Commit/push và nghiệm thu Remote CI (2026-12-12)
+
+### Tóm tắt report trước khi bổ sung
+
+Revision 10 đã có Linux namespace runner, gateway/MCP broker, Codex live completion/file_read/stream/cancel và public CLI smoke PASS. Local full regression là 413 passed / 0 failed / 2 ignored; Phase 1 PARTIAL do Claude version 2.1.314 chưa đạt minimum, discovery/hooks/plugins full matrix và Remote CI chưa đạt. Lượt cập nhật này chỉ đóng gate remote cho exact source SHA được ghi dưới đây; không chạy lại/claim mới cho live hoặc các backlog còn thiếu.
+
+### Source đã commit và push
+
+Operator đã xác nhận đồng ý commit/push và chạy CI.
+
+- Source ACP: `efa84a196392e6fc2c4393ebe54c7e94fda61e66` — feat(agent): add isolated ACP runner and live MCP acceptance.
+- CI correction: `07cb04276cd5d7a075012bbf2f44765addbefea8` — ci: install regression prerequisites and serialize database tests.
+- Branch: `ci/phase3-search-validation`, remote GitHub `tienlavan77/rustforge`.
+- Commit source gồm code/test/workflow và docs revision/report liên quan; không stage `.forgerust/edit-transactions/`, tmp/runtime, credentials hoặc model transcript.
+
+### Lần fail đầu và sửa CI
+
+Ở SHA efa84a1:
+
+- ACP isolated runner run [48916526554](https://github.com/tienlavan77/rustforge/actions/runs/48916526554): **SUCCESS**, gồm targeted và full serial regression.
+- Phase 4 run [48916526458](https://github.com/tienlavan77/rustforge/actions/runs/48916526458): **SUCCESS**.
+- Phase 3 run [48916526382](https://github.com/tienlavan77/rustforge/actions/runs/48916526382): **FAILED**. Recovery test thiếu executable mariadb-dump trên runner; skill_search gặp MariaDB deadlock khi full suite chạy parallel.
+- Đã sửa `.github/workflows/phase3-search.yml` cài mariadb-client/bubblewrap/python3 và bật user namespace chỉ trong CI VM; `scripts/validate-search-phase3.sh` chạy full regression với `--test-threads=1`. Shell syntax và git diff checks PASS.
+- Không xóa test, không retry mù để che failure và không tính run failed là PASS. Hai file cấu hình CI được commit/push riêng ở 07cb042; Rust/Python production source giữ nguyên so với source efa84a1.
+
+### Remote CI trên exact SHA cuối
+
+Cả ba run sau checkout **07cb04276cd5d7a075012bbf2f44765addbefea8**; kết quả đọc trực tiếp bằng GitHub CLI sau khi completed:
+
+| Workflow | Run | Kết quả |
+| --- | --- | --- |
+| ForgeRust ACP isolated runner | [48917215921](https://github.com/tienlavan77/rustforge/actions/runs/48917215921) | **SUCCESS** |
+| ForgeRust Phase 3 Search Validation | [48917175911](https://github.com/tienlavan77/rustforge/actions/runs/48917175911) | **SUCCESS** |
+| ForgeRust Phase 4 Edit Workspace and Publication Gate | [48917219320](https://github.com/tienlavan77/rustforge/actions/runs/48917219320) | **SUCCESS** |
+
+ACP run hoàn tất lúc **2026-12-12T02:12:53Z**. Checkout SHA assertion, prerequisites, fmt/check, serial ACP/namespace contracts và full serial regression đều SUCCESS. Log xác nhận container MariaDB và network disposable được remove trong cleanup.
+
+Trong **riêng step Full serial regression** của ACP run: **413 passed / 0 failed / 2 ignored**, **90 summaries**. Không cộng targeted steps hoặc các workflows khác vào aggregate này. Targeted agent unit 14 / CLI 1 / MCP 7 / file_read 2 là evidence riêng.
+
+Ignored remote:
+1. `codex_upstream_live_completion_mcp_and_cancel`: CI không có provider credential/consent; live PASS là run local riêng của Revision 10, không gọi đây là remote live PASS.
+2. `migration_up_down_and_atomic_retry`: cần R6_ISOLATED_DATABASE_URL fresh riêng, chưa chạy; không tính PASS.
+
+### Kết luận sau remote acceptance
+
+- **Remote CI exact code/config SHA 07cb042: PASS**, thay trạng thái NOT RUN trước đó trong phạm vi ba workflows nêu trên.
+- Báo cáo bổ sung này là thay đổi docs-only sau SHA đã nghiệm thu; không đồng nhất SHA commit report tiếp theo với SHA source/config đã test.
+- **Toàn Phase 1/Revision 10 vẫn PARTIAL**: Claude live/contract còn blocked bởi prerequisite version; discovery trap/hooks/plugins full matrix, host UI approval, OS Ctrl-C và exhaustive live descendant accounting vẫn chưa được xác minh. Remote PASS không đóng thay các gate đó.
+
