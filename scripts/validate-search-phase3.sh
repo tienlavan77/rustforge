@@ -28,4 +28,4 @@ run_gate() {
 # Giữ release gate giống nhau khi chạy local và trong CI.
 run_gate format cargo fmt --check
 run_gate check cargo check --all-targets
-run_gate tests cargo test --all-targets --no-fail-fast
+run_gate tests cargo test --all-targets --no-fail-fast -- --test-threads=1
