@@ -929,4 +929,3 @@ Ignored remote:
 - **Remote CI exact code/config SHA 07cb042: PASS**, thay trạng thái NOT RUN trước đó trong phạm vi ba workflows nêu trên.
 - Báo cáo bổ sung này là thay đổi docs-only sau SHA đã nghiệm thu; không đồng nhất SHA commit report tiếp theo với SHA source/config đã test.
 - **Toàn Phase 1/Revision 10 vẫn PARTIAL**: Claude live/contract còn blocked bởi prerequisite version; discovery trap/hooks/plugins full matrix, host UI approval, OS Ctrl-C và exhaustive live descendant accounting vẫn chưa được xác minh. Remote PASS không đóng thay các gate đó.
-
