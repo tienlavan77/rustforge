@@ -269,6 +269,7 @@ Mục tiêu của bước này là bổ sung các tool đọc còn thiếu trư�
 
 ### Bước 8 — Kế hoạch và approval trong hội thoại
 
+- Trước khi code, chạy agent khảo sát nền từ prompt/kế hoạch, tạo bộ ngữ cảnh có checksum và bằng chứng rồi bàn giao cho agent code chính trong cùng session. Agent khảo sát chỉ đọc; agent chính đối soát stale source và binding trước mutation. Thiết kế, lưu trữ và acceptance chi tiết: [work-or-chat.md](../work-or-chat.md#bổ-sung-bước-8--agent-khảo-sát-nền-trước-khi-code). Trạng thái: PLANNED.
 - Intent chỉ hỗ trợ đề xuất kế hoạch, không đổi runtime hoặc tự cấp quyền; xét ngữ cảnh/phủ định.
 - Agent có thể khảo sát bằng tool đọc đã cấp; tôn trọng yêu cầu chỉ lập kế hoạch/không tool.
 - Plan show/edit/stop là state/action trong cùng session; chỉ dùng bước approve khi policy của actor/project/profile yêu cầu.

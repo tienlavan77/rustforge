@@ -731,6 +731,7 @@ mod tests {
             .iter()
             .chain(crate::modules::mcp::chat_capabilities::EDIT_TOOLS.iter())
             .chain(crate::modules::mcp::chat_capabilities::EXECUTION_TOOLS.iter())
+            .chain(crate::modules::mcp::chat_capabilities::HISTORY_TOOLS.iter())
         {
             let mut events = vec![event(
                 session,

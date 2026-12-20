@@ -2,7 +2,7 @@
 //! Thao tác SQL metadata đúng scope; nội dung JSONL không đưa vào SQL.
 
 use super::model::ChatSession;
-use sqlx::{MySqlConnection, MySqlPool};
+use sqlx::{Acquire, MySqlConnection, MySqlPool};
 
 const COLUMNS: &str = "CAST(id AS CHAR(12)) AS id,owner_user_id,project_id,profile_id,profile_version,title,status,message_file,file_sha256,last_sequence,timeline_sequence,timeline_sha256,timeline_pending_sha256,timeline_pending_sequence,deleting,pending_sha256,pending_sequence";
 
@@ -94,12 +94,28 @@ pub(super) async fn delete(
     conn: &mut MySqlConnection,
     row: &ChatSession,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    for table in [
+        "chat_user_messages",
+        "chat_user_message_index_state",
+        "chat_session_participants",
+    ] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE session_id=? AND owner_user_id=? AND project_id=?"
+        ))
+        .bind(&row.id)
+        .bind(row.owner_user_id)
+        .bind(row.project_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("DELETE FROM chat_sessions WHERE id=? AND owner_user_id=? AND project_id=?")
         .bind(&row.id)
         .bind(row.owner_user_id)
         .bind(row.project_id)
-        .execute(conn)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

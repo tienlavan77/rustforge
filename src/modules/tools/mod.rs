@@ -8,6 +8,8 @@ pub mod code_search;
 pub mod edit_overlay;
 pub mod execution;
 pub mod file_read;
+pub mod node_execution;
+pub(crate) mod session_history;
 pub mod skill_search;
 
 pub mod edit_commit;

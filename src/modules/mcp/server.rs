@@ -35,6 +35,8 @@ const MAX_FRAME_BYTES: u64 = 64 * 1024;
 /// Giữ project đã xác minh và ID từ lần tìm gần nhất riêng cho một tiến trình.
 pub(super) struct Session {
     project_id: Option<u64>,
+    pub(super) history_context:
+        Option<crate::modules::chat_sessions::history_reader::HistoryContext>,
     discovered: HashMap<u64, DiscoveryEvidence>,
     pub(super) snapshot: ToolSnapshot,
     notifications: VecDeque<Value>,
@@ -131,6 +133,7 @@ impl Session {
         let edit_workspace = Arc::new(EditWorkspace::new());
         Self {
             project_id,
+            history_context: None,
             discovered: HashMap::new(),
             snapshot,
             notifications: VecDeque::new(),
@@ -409,6 +412,10 @@ pub(super) async fn agent_reader_request(
                 | "edit_review"
                 | "cargo"
                 | "git"
+                | "node"
+                | "npm"
+                | "session_search"
+                | "session_read"
         ) && !session.snapshot.tools.contains_key(name)
         {
             return Some(error(request["id"].clone(), -32000, "capability_denied"));
@@ -504,6 +511,7 @@ pub(super) fn skill_policy() -> ToolPolicy {
             ToolCapability::CodeGrep,
             ToolCapability::EditWorkspace,
             ToolCapability::Execution,
+            ToolCapability::SessionHistory,
         ],
     }
 }
@@ -605,6 +613,18 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
         ),
         ("cargo", ToolHandler::Cargo, vec![ToolCapability::Execution]),
         ("git", ToolHandler::Git, vec![ToolCapability::Execution]),
+        ("node", ToolHandler::Node, vec![ToolCapability::Execution]),
+        ("npm", ToolHandler::Npm, vec![ToolCapability::Execution]),
+        (
+            "session_search",
+            ToolHandler::SessionSearch,
+            vec![ToolCapability::SessionHistory],
+        ),
+        (
+            "session_read",
+            ToolHandler::SessionRead,
+            vec![ToolCapability::SessionHistory],
+        ),
     ]
     .into_iter()
     .map(|(name, handler, capabilities)| {
@@ -648,6 +668,10 @@ pub(super) fn bootstrap_registry() -> ToolRegistry {
                 | "edit_review"
                 | "cargo"
                 | "git"
+                | "node"
+                | "npm"
+                | "session_search"
+                | "session_read"
         )
     }))
     .expect("trusted MCP catalog must be valid")
@@ -721,7 +745,18 @@ pub(super) async fn handle_request(
             )
         }
         "ping" => success(id, json!({})),
-        "tools/list" => success(id, json!({"tools": ordered_tools(&session.snapshot)})),
+        "tools/list" => {
+            let mut tools = ordered_tools(&session.snapshot);
+            if session.history_context.is_none() {
+                tools.retain(|tool| {
+                    !matches!(
+                        Some(tool.name.as_str()),
+                        Some("session_search" | "session_read")
+                    )
+                });
+            }
+            success(id, json!({"tools": tools}))
+        }
         "tools/call" => match run_tool(pool, session, &request["params"], admit).await {
             Ok(value) => success(
                 id,
@@ -729,7 +764,10 @@ pub(super) async fn handle_request(
             ),
             Err((code, kind)) => {
                 let mut response = error(id, code, kind);
-                if let Some(name @ ("cargo" | "git")) = request["params"]["name"].as_str() {
+                if let Some(
+                    name @ ("cargo" | "git" | "node" | "npm" | "session_search" | "session_read"),
+                ) = request["params"]["name"].as_str()
+                {
                     let guide = format!("src/modules/tools/tool-usage/{name}.md");
                     response["error"]["data"] = json!({"usage_ref":guide,"instruction":format!("Read {guide} before retrying with corrected arguments")});
                 }
@@ -825,6 +863,26 @@ fn tool(name: &str) -> Value {
             "Commit only the active workspace generation and fingerprint returned by edit_review.",
             json!({"generation":{"type":"integer","minimum":0},"fingerprint":{"type":"string","minLength":71,"maxLength":71}}),
             json!(["generation", "fingerprint"]),
+        ),
+        "session_search" => (
+            "Search user messages in authorized sessions participated in by this profile; current session first. Read src/modules/tools/tool-usage/session_search.md after invalid arguments.",
+            json!({"query":{"type":"string","maxLength":512},"scope":{"type":"string","enum":["current","participated"]},"match_mode":{"type":"string","enum":["terms","substring"]},"session_id":{"type":"string","minLength":12,"maxLength":12},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":8192}}),
+            json!([]),
+        ),
+        "session_read" => (
+            "Read canonical messages or tool timeline from authorized sessions; omit session_id for current session. Read src/modules/tools/tool-usage/session_read.md after invalid arguments.",
+            json!({"session_id":{"type":"string","minLength":12,"maxLength":12},"view":{"type":"string","enum":["conversation","timeline"]},"before_sequence":{"type":"integer","minimum":1},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":8192}}),
+            json!([]),
+        ),
+        "node" => (
+            "Run Node built-in tests in a project-relative cwd. Read src/modules/tools/tool-usage/node.md after invalid arguments.",
+            json!({"action":{"type":"string","enum":["test"]},"cwd":{"type":"string","minLength":1,"maxLength":512},"files":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":512}},"name_pattern":{"type":"string","maxLength":512},"concurrency":{"type":"integer","minimum":1,"maximum":16}}),
+            json!(["action"]),
+        ),
+        "npm" => (
+            "Run an existing npm test script in a project-relative cwd; dependencies must already be installed. Read src/modules/tools/tool-usage/npm.md after invalid arguments.",
+            json!({"action":{"type":"string","enum":["test","run"]},"cwd":{"type":"string","minLength":1,"maxLength":512},"script":{"type":"string","minLength":1,"maxLength":128},"args":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":1024}}}),
+            json!(["action"]),
         ),
         "cargo" => (
             "Run an allowlisted Cargo action in the bound project root. Read src/modules/tools/tool-usage/cargo.md after invalid arguments.",
@@ -957,6 +1015,13 @@ pub(super) fn admit_tool(
     }
     let handler = definition.handler;
     let args = &params["arguments"];
+    if matches!(
+        handler,
+        ToolHandler::SessionSearch | ToolHandler::SessionRead
+    ) && (session.history_context.is_none() || args.get("project_id").is_some())
+    {
+        return Err((-32000, "history_context_required"));
+    }
     // Accept a legacy adapter's matching project marker only as a consistency
     // check; authorization remains bound exclusively to Session.project_id.
     // Chỉ chấp nhận marker project trùng từ adapter cũ để kiểm tra nhất quán;
@@ -1037,9 +1102,37 @@ async fn run_tool_inner(
             .map_err(|_| (-32000, "native_cancelled"))?;
     }
     let args = &params["arguments"];
+    if matches!(
+        handler,
+        ToolHandler::SessionSearch | ToolHandler::SessionRead
+    ) {
+        let context = session
+            .history_context
+            .as_ref()
+            .ok_or((-32000, "history_context_required"))?;
+        if session.project_id != Some(context.project) {
+            return Err((-32000, "history_context_required"));
+        }
+        let files = crate::modules::files::service::FileService::new(pool.clone());
+        let name = handler_key(handler);
+        return Ok(
+            match crate::modules::tools::session_history::call(pool, &files, context, name, args)
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"isError":true,"error_code":error.public_code(),"message":error.to_string(),"usage_ref":format!("src/modules/tools/tool-usage/{name}.md"),"instruction":format!("Read src/modules/tools/tool-usage/{name}.md before retrying with corrected arguments")})
+                }
+            },
+        );
+    }
+
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     let number = |key: &str, default: u16| args[key].as_u64().map_or(default, |n| n as u16);
-    if matches!(handler, ToolHandler::Cargo | ToolHandler::Git) {
+    if matches!(
+        handler,
+        ToolHandler::Cargo | ToolHandler::Git | ToolHandler::Node | ToolHandler::Npm
+    ) {
         let project_id = session
             .project_id
             .ok_or((-32000, "project_context_required"))?;

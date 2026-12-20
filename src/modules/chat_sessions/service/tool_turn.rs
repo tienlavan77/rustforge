@@ -139,7 +139,10 @@ impl ChatSessionService {
             Some(existing) => existing,
             None => {
                 let created = Arc::new(Mutex::new(
-                    ChatMcp::create(&self.pool, row.project_id).await?,
+                    ChatMcp::create(&self.pool, row.project_id).await.map_err(|error| {
+                        tracing::error!(target: "forgerust::chat", session_id=%row.id, project_id=row.project_id, error=?error, "chat MCP session creation failed");
+                        error
+                    })?,
                 ));
                 let mut sessions = self.mcp_sessions.lock().await;
                 if sessions.len() >= 1024 {
@@ -150,6 +153,15 @@ impl ChatSessionService {
         };
         let mut mcp_guard = mcp.lock().await;
         let mcp = &mut *mcp_guard;
+        mcp.bind_history(
+            crate::modules::chat_sessions::history_reader::HistoryContext {
+                owner: row.owner_user_id,
+                project: row.project_id,
+                profile: row.profile_id,
+                profile_version: row.profile_version,
+                session: row.id.clone(),
+            },
+        );
         let anthropic = profile.provider == "anthropic";
         let mut history = serde_json::to_value(messages).map_err(|_| AppError::BadGateway)?;
         let invocation = new_id()?;
@@ -279,6 +291,14 @@ impl ChatSessionService {
                     completed_tool_calls: completed_tool_calls.clone(),
                     updated_at: Utc::now().to_rfc3339(),
                 },
+            )
+            .await?;
+            crate::modules::chat_sessions::user_message_index::participate(
+                conn,
+                row,
+                profile.id,
+                row.last_sequence,
+                &Utc::now().to_rfc3339(),
             )
             .await?;
             let blocks = chat_tools::parse(&response, anthropic)?;

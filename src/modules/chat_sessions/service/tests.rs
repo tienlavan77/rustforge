@@ -6,6 +6,9 @@ use super::*;
 #[path = "database_tests.rs"]
 mod database_tests;
 
+#[path = "history_tests.rs"]
+mod history_tests;
+
 #[path = "context_tests.rs"]
 mod context_tests;
 

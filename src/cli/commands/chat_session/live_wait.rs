@@ -168,6 +168,22 @@ fn tool_activity(name: &str, arguments: &serde_json::Value) -> (String, String) 
     };
     let number = |key: &str| arguments.get(key).and_then(serde_json::Value::as_u64);
     let target = match name.as_str() {
+        "session_search" => format!(
+            "\"{}\" · {}",
+            text("query"),
+            text("scope").if_empty("participated")
+        ),
+        "session_read" => format!(
+            "{} · {}",
+            text("session_id").if_empty("session hiện tại"),
+            text("view").if_empty("conversation")
+        ),
+        "node" | "npm" => format!(
+            "{} · {} · trong {}",
+            text("action"),
+            text("script"),
+            text("cwd").if_empty(".")
+        ),
         "cargo" | "git" => format!(
             "{} · {}",
             text("action"),
@@ -213,6 +229,10 @@ fn tool_activity(name: &str, arguments: &serde_json::Value) -> (String, String) 
     let action = match name.as_str() {
         "cargo" => "Đang chạy Cargo",
         "git" => "Đang chạy Git",
+        "node" => "Đang chạy Node test",
+        "npm" => "Đang chạy npm test",
+        "session_search" => "Đang tìm lịch sử chat",
+        "session_read" => "Đang đọc lại session",
         "code_search" => "Đang tìm code",
         "code_grep" => "Đang grep trong source",
         "code_read" => "Đang đọc symbol",
@@ -239,7 +259,21 @@ fn compact_tool_call(name: &str, arguments: &serde_json::Value) -> String {
     };
     let mut fields = Vec::new();
     for key in [
-        "query", "path", "symbol", "pattern", "action", "target", "limit", "task",
+        "query",
+        "session_id",
+        "view",
+        "scope",
+        "path",
+        "symbol",
+        "pattern",
+        "action",
+        "cwd",
+        "script",
+        "files",
+        "args",
+        "target",
+        "limit",
+        "task",
     ] {
         if let Some(value) = object.get(key) {
             fields.push(format!("\"{key}\":{}", compact_json(value)));

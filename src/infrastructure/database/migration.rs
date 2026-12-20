@@ -38,11 +38,13 @@ mod tests {
                 .iter()
                 .any(|migration| migration.version == 20261217000200)
         );
-        assert!(
-            MIGRATOR
-                .iter()
-                .any(|migration| migration.version == 20261220000100)
-        );
+        for version in [20261220000100, 20261220000200] {
+            assert!(
+                MIGRATOR
+                    .iter()
+                    .any(|migration| migration.version == version)
+            );
+        }
     }
 }
 

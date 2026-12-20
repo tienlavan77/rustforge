@@ -214,6 +214,10 @@ pub(super) async fn initialize(
                         | "edit_discard"
                         | "cargo"
                         | "git"
+                        | "node"
+                        | "npm"
+                        | "session_search"
+                        | "session_read"
                 ) {
                     sqlx::query(
                         "UPDATE mcp_tools SET description=?, input_schema=?, schema_hash=? WHERE id=?",
@@ -246,6 +250,10 @@ pub(super) async fn initialize(
                     | "edit_discard"
                     | "cargo"
                     | "git"
+                    | "node"
+                    | "npm"
+                    | "session_search"
+                    | "session_read"
             ) {
                 vec![("project", "admin")]
             } else {
@@ -364,6 +372,10 @@ pub(super) async fn stdio_visible_names(
                             | "edit_discard"
                             | "cargo"
                             | "git"
+                            | "node"
+                            | "npm"
+                            | "session_search"
+                            | "session_read"
                     ))
         }),
         &rules,
@@ -449,6 +461,10 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                     | ("edit_discard", "edit_discard")
                     | ("cargo", "cargo")
                     | ("git", "git")
+                    | ("node", "node")
+                    | ("npm", "npm")
+                    | ("session_search", "session_search")
+                    | ("session_read", "session_read")
             )
             || caps != expected
         {

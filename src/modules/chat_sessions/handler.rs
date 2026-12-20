@@ -32,6 +32,10 @@ struct Scope {
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/admin/chat/sessions", post(create).get(list))
+        .route(
+            "/api/admin/chat/history-index/rebuild",
+            post(rebuild_history_index),
+        )
         .route("/api/admin/chat/sessions/{id}", get(history))
         .route("/api/admin/chat/sessions/{id}/timeline", get(timeline_page))
         .route(
@@ -500,4 +504,31 @@ async fn cancel(
             .cancel(user.id, q.project_id, &id, &q.request_id)
             .await?,
     ))
+}
+
+/// Rebuild one bounded history index page for the authenticated Admin and project.
+/// Rebuild một trang index history bounded cho Admin xác thực và project.
+async fn rebuild_history_index(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(input): Json<HistoryRebuildRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(
+        state
+            .chat_sessions
+            .rebuild_history_index(
+                user.id,
+                input.project_id,
+                input.after.as_deref().unwrap_or(""),
+            )
+            .await?,
+    ))
+}
+/// Strict administration input; caller never chooses an owner or filesystem path.
+/// Input quản trị strict; caller không chọn owner hoặc filesystem path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRebuildRequest {
+    project_id: u64,
+    after: Option<String>,
 }

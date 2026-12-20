@@ -89,6 +89,102 @@ impl ChatSessionService {
                 }
             }
         }
+        self.backfill_history_startup().await;
+    }
+
+    /// Backfill one owner/project page under existing locks without replaying providers or tools.
+    /// Backfill một trang owner/project dưới lock hiện hữu, không replay provider/tool.
+    pub async fn rebuild_history_index(
+        &self,
+        owner: u64,
+        project: u64,
+        after: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        self.ensure_project_active(project).await?;
+        if !after.is_empty() {
+            store::validate_id(after)?;
+        }
+        let ids: Vec<String> = sqlx::query_scalar("SELECT CAST(id AS CHAR(12)) FROM chat_sessions WHERE owner_user_id=? AND project_id=? AND deleting=0 AND id>? ORDER BY id LIMIT 21")
+            .bind(owner).bind(project).bind(after).fetch_all(&self.pool).await.map_err(db_error)?;
+        let more = ids.len() > 20;
+        let mut indexed = 0;
+        let mut failures = Vec::new();
+        let mut last = after.to_owned();
+        for id in ids.into_iter().take(20) {
+            last = id.clone();
+            let work = async {
+                let mut conn = self.lock(&id).await?;
+                let row = Self::row(&mut conn, owner, project, &id).await?;
+                if row.pending_sha256.is_some() || row.deleting {
+                    return Err(AppError::Conflict("History publication pending".into()));
+                }
+                let bytes = store::read(&self.files, project, &id)
+                    .await
+                    .map_err(store::file_error)?;
+                let sha = store::hash(&bytes);
+                if row.file_sha256.as_deref() != Some(&sha) {
+                    return Err(AppError::Conflict("History checksum mismatch".into()));
+                }
+                let turns = store::decode(&bytes, row.last_sequence)?;
+                super::user_message_index::rebuild(&mut conn, &row, &sha, &turns).await
+            }
+            .await;
+            match work {
+                Ok(()) => indexed += 1,
+                Err(error) => failures
+                    .push(serde_json::json!({"session_id":id,"error_code":error.public_code()})),
+            }
+        }
+        Ok(
+            serde_json::json!({"indexed":indexed,"failures":failures,"next_after":if more{Some(last)}else{None},"provider_calls":0}),
+        )
+    }
+
+    /// Seed missing history projections after startup without resuming closed-session work.
+    /// Bổ sung projection history thiếu khi startup, không resume work session đã đóng.
+    async fn backfill_history_startup(&self) {
+        let mut after = String::new();
+        loop {
+            let rows:Result<Vec<(String,u64,u64)>,_>=sqlx::query_as("SELECT CAST(s.id AS CHAR(12)),s.owner_user_id,s.project_id FROM chat_sessions s JOIN projects p ON p.id=s.project_id LEFT JOIN chat_user_message_index_state i ON i.session_id=s.id AND i.owner_user_id=s.owner_user_id AND i.project_id=s.project_id WHERE s.id>? AND s.deleting=0 AND s.pending_sha256 IS NULL AND p.is_active=1 AND (i.session_id IS NULL OR i.source_file_sha256<>s.file_sha256) ORDER BY s.id LIMIT 20")
+                .bind(&after).fetch_all(&self.pool).await;
+            let Ok(rows) = rows else {
+                tracing::warn!("History index startup scan unavailable");
+                return;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (id, owner, project) in rows {
+                after = id.clone();
+                let work = async {
+                    let mut conn = self.lock(&id).await?;
+                    let row = Self::row(&mut conn, owner, project, &id).await?;
+                    if row.pending_sha256.is_some() || row.deleting {
+                        return Err(AppError::Conflict("History publication pending".into()));
+                    }
+                    let bytes = store::read(&self.files, project, &id)
+                        .await
+                        .map_err(store::file_error)?;
+                    let sha = store::hash(&bytes);
+                    if row.file_sha256.as_deref() != Some(&sha) {
+                        return Err(AppError::Conflict("History checksum mismatch".into()));
+                    }
+                    let turns = store::decode(&bytes, row.last_sequence)?;
+                    super::user_message_index::publish(
+                        &mut conn,
+                        &row,
+                        &sha,
+                        row.last_sequence,
+                        &turns,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = work {
+                    tracing::warn!(session_id=%id,project_id=project,error_code=%error.public_code(),"History backfill requires reconciliation");
+                }
+            }
+        }
     }
 
     /// Share the control-plane pool and confined FileService.
@@ -262,10 +358,8 @@ impl ChatSessionService {
                 let seq = row
                     .pending_sequence
                     .ok_or_else(|| AppError::Conflict("Invalid session commit intent".into()))?;
-                store::decode(&bytes, seq)?;
-                repo::finish(conn, row, &actual, seq)
-                    .await
-                    .map_err(db_error)?;
+                let recovered = store::decode(&bytes, seq)?;
+                super::user_message_index::publish(conn, row, &actual, seq, &recovered).await?;
                 row.file_sha256 = Some(actual.clone());
                 row.last_sequence = seq;
             } else if row.file_sha256.as_deref() == Some(actual.as_str()) {
@@ -286,6 +380,7 @@ impl ChatSessionService {
             return Err(AppError::Conflict("Session file checksum mismatch".into()));
         }
         let mut turns = store::decode(&bytes, row.last_sequence)?;
+        super::user_message_index::publish(conn, row, &actual, row.last_sequence, &turns).await?;
         if let Ok(Some(checkpoint)) =
             super::checkpoint::load(conn, row.owner_user_id, row.project_id, &row.id).await
         {
@@ -403,9 +498,7 @@ impl ChatSessionService {
             row.file_sha256.as_deref(),
         )
         .await?;
-        repo::finish(conn, row, &checksum, seq)
-            .await
-            .map_err(db_error)?;
+        super::user_message_index::publish(conn, row, &checksum, seq, turns).await?;
         row.file_sha256 = Some(checksum);
         row.last_sequence = seq;
         self.sync_timeline(conn, row, turns).await?;

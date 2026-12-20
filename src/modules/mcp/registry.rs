@@ -24,6 +24,7 @@ pub enum ToolCapability {
     CodeGrep,
     EditWorkspace,
     Execution,
+    SessionHistory,
 }
 
 /// Lifecycle status controlling whether a tool can receive invocations.
@@ -61,6 +62,10 @@ pub enum ToolHandler {
     EditReview,
     Cargo,
     Git,
+    Node,
+    Npm,
+    SessionSearch,
+    SessionRead,
 }
 
 /// Resolve only handlers compiled into the trusted ForgeRust binary.
@@ -86,6 +91,10 @@ pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
         "edit_review" => Some(ToolHandler::EditReview),
         "cargo" => Some(ToolHandler::Cargo),
         "git" => Some(ToolHandler::Git),
+        "node" => Some(ToolHandler::Node),
+        "npm" => Some(ToolHandler::Npm),
+        "session_search" => Some(ToolHandler::SessionSearch),
+        "session_read" => Some(ToolHandler::SessionRead),
         _ => None,
     }
 }
@@ -113,6 +122,10 @@ pub fn handler_key(handler: ToolHandler) -> &'static str {
         ToolHandler::EditReview => "edit_review",
         ToolHandler::Cargo => "cargo",
         ToolHandler::Git => "git",
+        ToolHandler::Node => "node",
+        ToolHandler::Npm => "npm",
+        ToolHandler::SessionSearch => "session_search",
+        ToolHandler::SessionRead => "session_read",
     }
 }
 

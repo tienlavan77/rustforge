@@ -10,8 +10,8 @@ use crate::shared::error::AppError;
 use serde_json::{Value, json};
 use sqlx::MySqlPool;
 
-/// One owned chat MCP session with read and staged-edit capabilities; no subprocess capability.
-/// Một phiên chat thuộc owner với đọc và staged-edit; không có subprocess.
+/// Owned chat tools with policy-scoped execution and host-bound history identity.
+/// Tool chat thuộc owner với execution theo policy và identity history host bind.
 pub(crate) struct ChatMcp {
     registry: ToolRegistry,
     session: server::Session,
@@ -20,6 +20,24 @@ pub(crate) struct ChatMcp {
 }
 
 impl ChatMcp {
+    /// Bind host-authenticated history identity without accepting model scope overrides.
+    /// Bind identity history đã xác thực bởi host, không nhận override scope từ model.
+    pub(crate) fn bind_history(
+        &mut self,
+        context: crate::modules::chat_sessions::history_reader::HistoryContext,
+    ) {
+        self.session.history_context = Some(context);
+        if let Some(schema) = self.schema.as_array_mut() {
+            for name in ["session_search", "session_read"] {
+                if !schema.iter().any(|tool| tool["name"] == name) {
+                    if let Some(tool) = self.session.snapshot.tools.get(name) {
+                        schema.push(serde_json::json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema}));
+                    }
+                }
+            }
+        }
+    }
+
     /// Return the exact generation/fingerprint review required before host commit.
     /// Trả generation/fingerprint chính xác bắt buộc trước host commit.
     pub(crate) async fn edit_review(&self, pool: &MySqlPool) -> Result<Value, AppError> {
@@ -84,9 +102,13 @@ impl ChatMcp {
     /// Load only policy-visible chat tools, keeping host commit outside agent authority.
     /// Chỉ nạp tool chat policy cho phép, giữ quyền host commit ngoài agent.
     pub(crate) async fn create(pool: &MySqlPool, project: u64) -> Result<Self, AppError> {
-        let (registry, mut session) = server::agent_chat_session(pool, project)
-            .await
-            .map_err(|_| AppError::ServiceUnavailable)?;
+        let (registry, mut session) =
+            server::agent_chat_session(pool, project)
+                .await
+                .map_err(|error| {
+                tracing::warn!(project_id=project, error_kind=%error, "Chat MCP registry initialization failed");
+                AppError::ServiceUnavailable
+            })?;
         session.snapshot.tools.retain(|name, _| is_chat_tool(name));
         if !READ_TOOLS
             .iter()
@@ -106,9 +128,11 @@ impl ChatMcp {
         )
         .await
         .ok_or(AppError::ServiceUnavailable)?;
-        let tools = listed["result"]["tools"]
-            .as_array()
-            .ok_or(AppError::ServiceUnavailable)?;
+        let tools = listed["result"]["tools"].as_array().ok_or_else(|| {
+            #[cfg(test)]
+            eprintln!("MCP tools/list missing result: {listed:?}");
+            AppError::ServiceUnavailable
+        })?;
         let schema = READ_TOOLS
             .iter()
             .chain(EDIT_TOOLS.iter())
@@ -137,9 +161,10 @@ impl ChatMcp {
         }
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
-        let tool_timeout = if name == "cargo"
-            && arguments["action"] == "test"
-            && arguments["target"] == "all-targets"
+        let tool_timeout = if matches!(name, "node" | "npm")
+            || name == "cargo"
+                && arguments["action"] == "test"
+                && arguments["target"] == "all-targets"
         {
             std::time::Duration::from_secs(31 * 60)
         } else {

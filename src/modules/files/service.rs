@@ -778,6 +778,23 @@ impl FileService {
         Ok(fs::canonicalize(root)?)
     }
 
+    /// Resolve an existing execution directory or test file inside the project root.
+    /// Phân giải directory thực thi hoặc file test trong root project, chặn symlink thoát root.
+    pub(crate) async fn execution_path(
+        &self,
+        project_id: u64,
+        relative: &str,
+        directory: bool,
+    ) -> Result<PathBuf, FileServiceError> {
+        let root = self.execution_root(project_id).await?;
+        let path = path_policy::resolve(&root, relative)?;
+        let metadata = fs::metadata(&path)?;
+        if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+            return Err(FileServiceError::InvalidRelativePath(relative.to_owned()));
+        }
+        Ok(path)
+    }
+
     /// Resolve project scope and honor native stop checkpoints around the awaited lookup.
     /// Resolve scope project và tuân checkpoint stop native quanh lookup đang await.
     pub(super) async fn root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {

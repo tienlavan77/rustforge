@@ -31,7 +31,7 @@ pub(crate) const EDIT_TOOLS: [&str; 10] = [
 /// Recognize a registered read tool without granting permission.
 /// Nhận diện tool đọc đăng ký mà không cấp quyền.
 pub(crate) fn is_chat_read_tool(name: &str) -> bool {
-    READ_TOOLS.contains(&name)
+    READ_TOOLS.contains(&name) || HISTORY_TOOLS.contains(&name)
 }
 
 /// Recognize an agent-visible tool; runtime must still enforce session registry admission.
@@ -42,4 +42,8 @@ pub(crate) fn is_chat_tool(name: &str) -> bool {
 
 /// Process execution capabilities; never classify them as read-only.
 /// Capability thực thi process; không phân loại thành read-only.
-pub(crate) const EXECUTION_TOOLS: [&str; 2] = ["cargo", "git"];
+pub(crate) const EXECUTION_TOOLS: [&str; 4] = ["cargo", "git", "node", "npm"];
+
+/// History reads require a host-bound principal and current chat session.
+/// Đọc history yêu cầu principal host bind và session chat hiện tại.
+pub(crate) const HISTORY_TOOLS: [&str; 2] = ["session_search", "session_read"];
