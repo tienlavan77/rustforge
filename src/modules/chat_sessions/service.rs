@@ -286,6 +286,18 @@ impl ChatSessionService {
             return Err(AppError::Conflict("Session file checksum mismatch".into()));
         }
         let mut turns = store::decode(&bytes, row.last_sequence)?;
+        if let Ok(Some(checkpoint)) =
+            super::checkpoint::load(conn, row.owner_user_id, row.project_id, &row.id).await
+        {
+            if !super::checkpoint::validate(&checkpoint, &turns) {
+                tracing::warn!(
+                    target = "forgerust::chat::context",
+                    session_id = %row.id,
+                    project_id = row.project_id,
+                    "stale context checkpoint ignored"
+                );
+            }
+        }
         // With the advisory lock held, a pending turn belongs to a prior interrupted operation.
         // Khi đang giữ khóa advisory, lượt pending thuộc operation trước đã gián đoạn.
         if let Some(last) = turns.last_mut().filter(|t| t.status == "pending") {
@@ -397,6 +409,27 @@ impl ChatSessionService {
         row.file_sha256 = Some(checksum);
         row.last_sequence = seq;
         self.sync_timeline(conn, row, turns).await?;
+        if let Some(checkpoint) = super::checkpoint::build(turns, seq) {
+            if let Err(error) = super::checkpoint::save(
+                conn,
+                row.owner_user_id,
+                row.project_id,
+                &row.id,
+                &checkpoint,
+            )
+            .await
+            {
+                // The canonical transcript remains authoritative when an optimization checkpoint fails.
+                // Transcript canonical vẫn là nguồn đúng khi checkpoint tối ưu hóa bị lỗi.
+                tracing::warn!(
+                    target = "forgerust::chat::context",
+                    session_id = %row.id,
+                    project_id = row.project_id,
+                    error_code = %error.public_code(),
+                    "context checkpoint publish deferred"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -637,7 +670,17 @@ impl ChatSessionService {
             Some(address) => transport.test_endpoint(address),
             None => transport,
         };
-        let request = provider_history(&turns, &input.content)?;
+        let checkpoint =
+            super::checkpoint::load(&mut conn, row.owner_user_id, row.project_id, &row.id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|checkpoint| super::checkpoint::validate(checkpoint, &turns));
+        let request = provider_history(
+            &turns,
+            &input.content,
+            checkpoint.as_ref().map(|value| value.summary.as_str()),
+        )?;
         let turn = ChatTurn {
             schema_version: 1,
             sequence: row.last_sequence + 1,
@@ -723,29 +766,21 @@ impl ChatSessionService {
     }
 }
 
-/// Send only complete exchanges to providers; failed turns remain visible in the transcript.
-/// Chỉ gửi lượt hoàn chỉnh tới provider; lượt lỗi vẫn hiển thị trong transcript.
-fn provider_history(turns: &[ChatTurn], content: &str) -> Result<ChatRequest, AppError> {
-    let mut messages = Vec::new();
-    for turn in turns.iter().filter(|t| t.status == "completed") {
-        if let Some(agent) = &turn.agent {
-            messages.push(ChatMessage {
-                role: "user".into(),
-                content: turn.owner.content.clone(),
-            });
-            messages.push(ChatMessage {
-                role: "assistant".into(),
-                content: agent.content.clone(),
-            });
-        }
-    }
-    messages.push(ChatMessage {
-        role: "user".into(),
-        content: content.into(),
-    });
-    let request = ChatRequest { messages };
-    request.validate()?;
-    Ok(request)
+/// Project at most five complete exchanges without modifying durable history or active tool rounds.
+/// Chiếu tối đa năm lượt hoàn chỉnh, không sửa history bền vững hoặc vòng tool đang chạy.
+fn provider_history(
+    turns: &[ChatTurn],
+    content: &str,
+    summary: Option<&str>,
+) -> Result<ChatRequest, AppError> {
+    let plan = super::context::plan_with_summary(
+        turns,
+        content,
+        crate::modules::agent_profiles::chat::HISTORY_BYTES,
+        summary,
+    )?;
+    tracing::debug!(target: "forgerust::chat::context", policy="recent_five_v1", selected_exchanges=plan.selected, omitted_exchanges=plan.omitted, context_bytes=plan.bytes, context_degraded=plan.degraded, "provider context planned");
+    Ok(plan.request)
 }
 
 #[cfg(test)]

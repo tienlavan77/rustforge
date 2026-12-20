@@ -15,6 +15,7 @@ pub mod binding;
 pub mod chat;
 pub(crate) mod chat_tools;
 pub(crate) mod chat_transport;
+pub(crate) mod context_budget;
 pub mod gateway;
 pub mod invoke;
 pub mod packet;

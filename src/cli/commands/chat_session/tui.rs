@@ -103,16 +103,6 @@ impl TranscriptViewport {
     }
 }
 
-fn layout_transcript(history: &[String], width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    for entry in history {
-        for line in entry.split('\n') {
-            wrap_transcript_line(&line.replace('\t', "    "), width, &mut rows);
-        }
-    }
-    rows
-}
-
 fn wrap_transcript_line(mut line: &str, width: usize, rows: &mut Vec<String>) {
     if line.is_empty() {
         rows.push(String::new());

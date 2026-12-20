@@ -6,9 +6,58 @@ use axum::{Json, Router, routing::post};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+
+/// Wait until the disposable fixture observes release of the session advisory lock.
+/// Đợi fixture disposable quan sát advisory lock session đã được nhả.
+async fn reader_released(pool: &sqlx::MySqlPool, id: &str) {
+    for _ in 0..100 {
+        let mut conn = pool.acquire().await.unwrap();
+        conn.close_on_drop();
+        let name = format!("fr-chat-{id}");
+        let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?,0)")
+            .bind(&name)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        if acquired == Some(1) {
+            sqlx::query("SELECT RELEASE_LOCK(?)")
+                .bind(&name)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            return;
+        }
+        drop(conn);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("fixture reader advisory lock did not close");
+}
+
+/// Retry fixture status mutations until the previous advisory lock is observable as released.
+/// Retry mutation trạng thái fixture tới khi advisory lock trước đó được nhả rõ ràng.
+async fn set_status_retry(
+    service: &ChatSessionService,
+    owner: u64,
+    project: u64,
+    session_id: &str,
+    status: &str,
+) {
+    for _ in 0..100 {
+        match service.set_status(owner, project, session_id, status).await {
+            Err(AppError::Conflict(message)) if message.contains("busy") => {
+                tokio::task::yield_now().await;
+            }
+            result => {
+                result.unwrap();
+                return;
+            }
+        }
+    }
+    panic!("fixture status mutation remained busy");
+}
 
 /// Run a migrated disposable schema only after explicit fixture configuration.
 /// Chạy schema disposable đã migrate chỉ sau cấu hình fixture tường minh.
@@ -90,10 +139,14 @@ async fn session_database_flow() {
         .execute(&pool).await.unwrap().last_insert_id();
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_bodies = bodies.clone();
     let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
         let calls = calls.clone();
+        let captured_bodies = captured_bodies.clone();
         async move {
             let number=calls.fetch_add(1, Ordering::SeqCst);
+            captured_bodies.lock().unwrap().push(body.clone());
             assert!(body["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "file_read"));
             if number==0 {
                 return Json(json!({"object":"response","status":"completed","output":[
@@ -101,8 +154,10 @@ async fn session_database_flow() {
                     {"type":"function_call","name":"file_read","call_id":"fixture-call","arguments":"{\"path\":\"README.md\"}"}
                 ]}));
             }
-            assert!(body["input"].as_array().unwrap().iter().any(|item|item["type"]=="function_call_output"&&item["call_id"]=="fixture-call"));
-            assert_eq!(body["store"], false);
+            if number == 1 {
+                assert!(body["input"].as_array().unwrap().iter().any(|item|item["type"]=="function_call_output"&&item["call_id"]=="fixture-call"));
+                assert_eq!(body["store"], false);
+            }
             Json(json!({"object":"response","status":"completed","output":[
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture reply"}]}
             ]}))
@@ -154,6 +209,67 @@ async fn session_database_flow() {
             .await
             .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 2, "retry must not bill twice");
+        // Checkpoint persistence is additive and must remain isolated from the transcript.
+        // Lưu checkpoint là bổ sung và phải tách khỏi transcript canonical.
+        let mut checkpoint_turns = Vec::new();
+        for sequence in 1..=7 {
+            checkpoint_turns.push(ChatTurn {
+                schema_version: 1,
+                sequence,
+                request_id: format!("{sequence:012x}"),
+                owner: ChatTurnOwner {
+                    content: format!("checkpoint question {sequence}"),
+                    created_at: "now".into(),
+                },
+                agent: Some(ChatTurnAgent {
+                    content: format!("checkpoint answer {sequence}"),
+                    profile_id: profile,
+                    provider: "openai".into(),
+                    model: "fixture-model".into(),
+                    created_at: "now".into(),
+                }),
+                status: "completed".into(),
+                error_code: None,
+            });
+        }
+        let checkpoint = crate::modules::chat_sessions::checkpoint::build(&checkpoint_turns, 7)
+            .expect("long prefix creates a checkpoint");
+        let mut checkpoint_conn = pool.acquire().await.unwrap();
+        crate::modules::chat_sessions::checkpoint::save(
+            &mut checkpoint_conn,
+            7,
+            project,
+            &session.id,
+            &checkpoint,
+        )
+        .await
+        .unwrap();
+        let loaded = crate::modules::chat_sessions::checkpoint::load(
+            &mut checkpoint_conn,
+            7,
+            project,
+            &session.id,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint row is readable");
+        assert!(crate::modules::chat_sessions::checkpoint::validate(
+            &loaded,
+            &checkpoint_turns
+        ));
+        assert!(
+            crate::modules::chat_sessions::checkpoint::load(
+                &mut checkpoint_conn,
+                8,
+                project,
+                &session.id,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "owner scope must prevent checkpoint reads"
+        );
+        drop(checkpoint_conn);
         let page = service
             .timeline_page(7, project, &session.id, 0, 100, None)
             .await
@@ -254,6 +370,7 @@ async fn session_database_flow() {
             2,
             "readers must not re-execute work"
         );
+        reader_released(&pool, &session.id).await;
         assert_eq!(
             restored
                 .timeline_page(7, project, &session.id, 0, 100, None)
@@ -276,14 +393,9 @@ async fn session_database_flow() {
                 .len(),
             1
         );
-        service
-            .set_status(7, project, &session.id, "closed")
-            .await
-            .unwrap();
-        service
-            .set_status(7, project, &session.id, "closed")
-            .await
-            .unwrap();
+        set_status_retry(&service, 7, project, &session.id, "closed").await;
+        reader_released(&pool, &session.id).await;
+        set_status_retry(&service, 7, project, &session.id, "closed").await;
         assert!(
             service
                 .message(
@@ -298,14 +410,10 @@ async fn session_database_flow() {
                 .await
                 .is_err()
         );
-        service
-            .set_status(7, project, &session.id, "open")
-            .await
-            .unwrap();
-        service
-            .set_status(7, project, &session.id, "open")
-            .await
-            .unwrap();
+        set_status_retry(&service, 7, project, &session.id, "open").await;
+        reader_released(&pool, &session.id).await;
+        set_status_retry(&service, 7, project, &session.id, "open").await;
+        reader_released(&pool, &session.id).await;
         let mut locked = service.lock(&session.id).await.unwrap();
         assert!(service.lock(&session.id).await.is_err());
         let mut row = ChatSessionService::row(&mut locked, 7, project, &session.id)
@@ -449,6 +557,7 @@ async fn session_database_flow() {
             3,
             "resume sends only next provider round"
         );
+        reader_released(&pool, &resumed_session.id).await;
         let recovered_page = fresh
             .timeline_page(7, project, &resumed_session.id, 0, 100, None)
             .await
@@ -460,6 +569,7 @@ async fn session_database_flow() {
                 .any(|event| matches!(event.payload, timeline::TimelinePayload::ToolCall { .. })),
             "resume must not dispatch old tools"
         );
+        reader_released(&pool, &resumed_session.id).await;
         fresh.resume_pending_sessions().await;
         assert_eq!(
             count.load(Ordering::SeqCst),

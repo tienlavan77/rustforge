@@ -91,6 +91,11 @@ impl ChatTransport {
                 if let Some(effort) = &transport.effort {
                     body["reasoning"] = json!({"effort":effort});
                 }
+                super::context_budget::validate(
+                    &body,
+                    transport.endpoint.as_str(),
+                    &transport.model,
+                )?;
                 let mut response = transport
                     .client
                     .post(transport.endpoint.clone())

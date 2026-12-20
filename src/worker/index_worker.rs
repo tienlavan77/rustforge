@@ -84,7 +84,7 @@ async fn index_job(
     job: &IndexJob,
 ) -> Result<Option<&'static str>, AppError> {
     let project_id = scope.project_id();
-    if !registry.supports(&job.path) || job.path.starts_with(".forgerust/") {
+    if job.path.starts_with(".forgerust/") {
         return Ok(Some("Path is not supported by the code index"));
     }
     if files.path_matches_exclude(project_id, &job.path).await? {
@@ -120,7 +120,14 @@ async fn index_job(
             return Ok(Some("Source checksum is unchanged"));
         }
     }
-    let scanned = parse_scanned_file(registry, &job.path, content.checksum, &content.content)?;
+    let scanned = match parse_scanned_file(registry, &job.path, content.checksum, &content.content)
+    {
+        Ok(scanned) => scanned,
+        Err(crate::modules::code_index::error::CodeIndexError::UnsupportedLanguage) => {
+            return Ok(Some("Path is not supported by the code index"));
+        }
+        Err(error) => return Err(error.into()),
+    };
     tracing::debug!(project_id, path = %job.path, tests_count = scanned.parse_result.tests.len(), "Worker parsed source file");
     index_repository::replace_file(scope, pool, &scanned).await?;
     Ok(None)

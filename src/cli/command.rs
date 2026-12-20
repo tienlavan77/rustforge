@@ -98,8 +98,8 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: Option<ServerCommand>,
     },
-    /// Start the local ForgeRust HTTP server (alias for `server start`).
-    /// Khởi động HTTP server ForgeRust cục bộ (bí danh của `server start`).
+    /// Start the local HTTP server and follow logs across restarts.
+    /// Khởi động HTTP server cục bộ và xem log liên tục qua restart.
     Start,
     /// Restart the local ForgeRust HTTP server (alias for `server restart`).
     /// Khởi động lại HTTP server ForgeRust cục bộ (bí danh của `server restart`).
@@ -866,11 +866,16 @@ mod tests {
         assert!(cli.command.is_none());
     }
 
+    /// Parse the bare lifecycle namespace without selecting a server action.
+    /// Parse namespace lifecycle không chọn thao tác server cụ thể.
     #[test]
     fn parse_server_command() {
         let cli = Cli::try_parse_from(["forgerust", "server"]).unwrap();
 
-        assert!(matches!(cli.command, Some(CliCommand::Server)));
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Server { command: None })
+        ));
     }
 
     #[test]

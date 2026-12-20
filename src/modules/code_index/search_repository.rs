@@ -243,7 +243,18 @@ pub async fn fetch_rows(
     language: Option<&str>,
     path_prefix: Option<&str>,
     kind: Option<&str>,
-) -> Result<(Vec<SearchRow>, Option<(u64, String)>), CodeIndexError> {
+) -> Result<
+    (
+        Vec<SearchRow>,
+        Option<(u64, String)>,
+        Option<(u64, Option<u64>, Option<String>, String)>,
+    ),
+    CodeIndexError,
+> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| CodeIndexError::Database(e.to_string()))?;
     let rows = sqlx::query_as::<_, SearchRow>("SELECT f.path,f.language,f.summary AS file_summary,f.sha256,f.index_version,s.symbol_key,s.name,s.kind,s.summary AS symbol_summary,s.signature,s.content_sha256,s.start_line,s.end_line FROM code_index_files f LEFT JOIN code_index_symbols s ON s.project_id=f.project_id AND s.file_id=f.id WHERE f.project_id=? AND (? IS NULL OR f.language=?) AND (? IS NULL OR f.path=? OR f.path LIKE ?) AND (? IS NULL OR s.kind=?)")
         .bind(project_id)
         .bind(language)
@@ -259,15 +270,25 @@ pub async fn fetch_rows(
         }))
         .bind(kind)
         .bind(kind)
-        .fetch_all(pool).await.map_err(|e| CodeIndexError::Database(e.to_string()))?;
+        .fetch_all(&mut *tx).await.map_err(|e| CodeIndexError::Database(e.to_string()))?;
     let metadata = sqlx::query_as::<_, (u64, String)>(
         "SELECT index_version,status FROM code_index_metadata WHERE project_id=?",
     )
     .bind(project_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| CodeIndexError::Database(e.to_string()))?;
-    Ok((rows, metadata))
+    let publication = sqlx::query_as(
+        "SELECT index_version,graph_version,resolver_version,status FROM code_index_metadata WHERE project_id=?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| CodeIndexError::Database(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| CodeIndexError::Database(e.to_string()))?;
+    Ok((rows, metadata, publication))
 }
 
 /// Read the current published graph revision and resolver version for a project.

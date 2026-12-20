@@ -5,6 +5,7 @@
 /// Standardized error codes used throughout the application.
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorCode {
+    ContextBudgetExceeded,
     BadRequest,
     Unauthorized,
     Forbidden,
@@ -28,6 +29,7 @@ impl ErrorCode {
     /// Return the string representation of the error code.
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::ContextBudgetExceeded => "CONTEXT_BUDGET_EXCEEDED",
             Self::BadRequest => "BAD_REQUEST",
             Self::Unauthorized => "UNAUTHORIZED",
             Self::Forbidden => "FORBIDDEN",

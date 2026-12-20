@@ -6,6 +6,9 @@ use super::*;
 #[path = "database_tests.rs"]
 mod database_tests;
 
+#[path = "context_tests.rs"]
+mod context_tests;
+
 /// Build deterministic test exchange with escaped multiline text.
 /// Tạo lượt test xác định với text nhiều dòng được escape.
 fn turn(sequence: u64) -> ChatTurn {
@@ -76,8 +79,8 @@ fn session_history_projection() {
     failed.agent = None;
     failed.status = "failed".into();
     failed.error_code = Some("UPSTREAM_FAILED".into());
-    let history = provider_history(&[turn(1), failed], "continue").unwrap();
+    let history = provider_history(&[turn(1), failed], "continue", None).unwrap();
     assert_eq!(history.messages.len(), 3);
     assert_eq!(history.messages[2].content, "continue");
-    assert!(provider_history(&[], " ").is_err());
+    assert!(provider_history(&[], " ", None).is_err());
 }

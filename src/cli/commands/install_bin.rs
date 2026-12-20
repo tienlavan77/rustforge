@@ -1,3 +1,6 @@
+//! Install the CLI and its built companion server atomically per executable.
+//! Cài CLI và server đã build đi kèm, thay nguyên tử từng executable.
+
 use std::{env, fs, io};
 
 use uuid::Uuid;
@@ -51,6 +54,12 @@ pub fn execute(force: bool) -> io::Result<()> {
     }
 
     println!("Installed: {}", destination.display());
+    let companion = source.with_file_name("forgerust-server");
+    let installed_server = directory.join("forgerust-server");
+    if companion.is_file() && companion != installed_server {
+        install_companion(&companion, &installed_server, force)?;
+        println!("Installed: {}", installed_server.display());
+    }
     // Store the repository environment file in the user's ForgeRust config
     // directory so the installed CLI works from any project directory.
     if let Some(source_env) = source
@@ -76,4 +85,34 @@ pub fn execute(force: bool) -> io::Result<()> {
         eprintln!("Add ~/.local/bin to PATH: export PATH=\"$HOME/.local/bin:$PATH\"");
     }
     Ok(())
+}
+
+/// Copy the built server through a temporary file so running installations remain intact.
+/// Copy server đã build qua file tạm để không ghi đè trực tiếp binary đang chạy.
+fn install_companion(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    force: bool,
+) -> io::Result<()> {
+    let temporary = destination.with_file_name(format!(".forgerust-server-{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::File::create_new(&temporary)?;
+        io::copy(&mut input, &mut output)?;
+        output.set_permissions(input.metadata()?.permissions())?;
+        output.sync_all()?;
+        drop(output);
+        if force {
+            fs::rename(&temporary, destination)
+        } else {
+            fs::hard_link(&temporary, destination)
+        }
+    })();
+    let cleanup = fs::remove_file(&temporary);
+    result?;
+    match cleanup {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }

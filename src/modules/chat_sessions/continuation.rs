@@ -340,4 +340,40 @@ mod tests {
         assert_eq!(value["provider"], "openai");
         assert_eq!(value["round"], 2);
     }
+
+    /// Reject missing history or an intermediate response state before automatic resume.
+    /// Từ chối history thiếu hoặc state response trung gian trước automatic resume.
+    #[test]
+    fn resume_rejects_missing_history_and_intermediate_state() {
+        let history = serde_json::json!([
+            {"type":"function_call","call_id":"call1","name":"file_read","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call1","output":"ok"}
+        ]);
+        let mut saved = Envelope {
+            schema_version: 1,
+            provider: "openai".into(),
+            request_id: "abcdefabcdef".into(),
+            round: 1,
+            state: "completed".into(),
+            history_sha256: digest(&serde_json::to_vec(&history).unwrap()),
+            history: Some(history),
+            profile_version: Some(1),
+            catalog_sha256: Some("catalog".into()),
+            final_text: Some("done".into()),
+            workspace_open: false,
+            response_sha256: None,
+            provider_message_id: None,
+            provider_projection: None,
+            completed_tool_calls: vec!["call1".into()],
+            updated_at: "now".into(),
+        };
+        assert!(resumable(&saved, "abcdefabcdef", "openai", Some(1)));
+        saved.history = None;
+        assert!(!resumable(&saved, "abcdefabcdef", "openai", Some(1)));
+        saved.history = Some(serde_json::json!([]));
+        saved.history_sha256 =
+            digest(&serde_json::to_vec(saved.history.as_ref().unwrap()).unwrap());
+        saved.state = "response_received".into();
+        assert!(!resumable(&saved, "abcdefabcdef", "openai", Some(1)));
+    }
 }

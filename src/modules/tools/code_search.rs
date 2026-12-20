@@ -145,7 +145,7 @@ pub async fn search(
         .await
         .map_err(|error| CodeIndexError::FileService(error.to_string()))?;
     let terms = normalize(&request.query);
-    let (rows, published) = crate::modules::code_index::search_repository::fetch_rows(
+    let (rows, published, publication) = crate::modules::code_index::search_repository::fetch_rows(
         pool,
         request.project_id,
         request.language.as_deref(),
@@ -157,9 +157,6 @@ pub async fn search(
         request.kind.as_deref(),
     )
     .await?;
-    let publication =
-        crate::modules::code_index::search_repository::fetch_publication(pool, request.project_id)
-            .await?;
     let mut results = rows
         .into_iter()
         .filter_map(|row| rank(row, &terms, published.as_ref()))

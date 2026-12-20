@@ -194,10 +194,7 @@ impl ChatSessionService {
         loop {
             round = round.saturating_add(1);
             self.tool_admission(row).await?;
-            if serde_json::to_vec(&history).map_or(true, |b| b.len() > 8 * 1_048_576) {
-                return Err(AppError::TooManyRequests);
-            }
-            let history_bytes = serde_json::to_vec(&history).map_err(|_| AppError::BadGateway)?;
+            let history_bytes = crate::modules::chat_sessions::context::round_history(&history)?;
             crate::modules::chat_sessions::continuation::append(
                 &self.files,
                 conn,

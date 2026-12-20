@@ -229,6 +229,11 @@ impl AnthropicTransport {
         if let Some(effort) = &self.effort {
             body["output_config"] = serde_json::json!({"effort":effort});
         }
+        crate::modules::agent_profiles::context_budget::validate(
+            &body,
+            self.endpoint.as_str(),
+            &self.model,
+        )?;
         let mut response = client
             .post(self.endpoint.clone())
             .header("x-api-key", self.key.clone())

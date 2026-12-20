@@ -1,6 +1,8 @@
 //! Persistent project-scoped chat sessions backed by JSONL message files.
 //! Session chat bền vững theo project, lưu message bằng file JSONL.
 
+pub(crate) mod checkpoint;
+pub(crate) mod context;
 pub(crate) mod continuation;
 pub mod events;
 pub mod handler;

@@ -18,6 +18,9 @@ use super::{error_code::ErrorCode, error_response::ErrorResponse};
 /// Shared application error types.
 #[derive(Debug)]
 pub enum AppError {
+    /// Mandatory context cannot fit the configured provider projection budget.
+    /// Context bắt buộc không vừa budget projection provider đã cấu hình.
+    ContextBudgetExceeded,
     BadRequest(String),
     Unauthorized,
     Forbidden,
@@ -54,6 +57,7 @@ impl AppError {
     /// Convert an application error into an HTTP status code.
     fn status_code(&self) -> StatusCode {
         match self {
+            Self::ContextBudgetExceeded => StatusCode::BAD_REQUEST,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadGateway
@@ -119,6 +123,7 @@ impl AppError {
     /// Trả mã lỗi chuẩn hóa dùng trong log và trạng thái lượt đã lưu.
     fn error_code(&self) -> ErrorCode {
         match self {
+            Self::ContextBudgetExceeded => ErrorCode::ContextBudgetExceeded,
             Self::UnprocessableEntity(_) => ErrorCode::UnprocessableEntity,
             Self::ServiceUnavailable => ErrorCode::ServiceUnavailable,
             Self::BadGateway => ErrorCode::BadGateway,
@@ -142,6 +147,7 @@ impl AppError {
     /// Generate a safe message to return to the client.
     fn public_message(&self) -> String {
         match self {
+            Self::ContextBudgetExceeded => "Required provider context exceeds its budget".into(),
             Self::UnprocessableEntity(message) => message.clone(),
             Self::ServiceUnavailable => "Agent invocation is not configured or enabled".into(),
             Self::BadGateway => "Agent upstream failed".into(),
