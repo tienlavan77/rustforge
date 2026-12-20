@@ -1,5 +1,5 @@
-//! Bounded ACP v1 transport, session filtering, safe text output and supervised cleanup.
-//! Transport ACP v1 bounded, lọc session, xuất text an toàn và cleanup được giám sát.
+//! Explicit native/ACP routing, bounded ACP transport and supervised cleanup.
+//! Routing native/ACP tường minh, transport ACP bounded và cleanup được giám sát.
 
 use crate::{cli::command::AgentCommand, modules::files::service::FileService};
 use serde_json::{Value, json};
@@ -16,15 +16,85 @@ const MAX_PROMPT: usize = 32 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Admit an explicitly configured pinned Codex runner; reject missing or unsupported live profiles.
-/// Cấp runner Codex pin phiên bản được cấu hình rõ; chặn profile live thiếu hoặc không hỗ trợ.
+/// Route native explicitly while retaining admission for pinned ACP profiles.
+/// Route native tường minh và giữ admission cho profile ACP đã pin.
 pub async fn execute(command: AgentCommand) -> Result<()> {
-    let AgentCommand::Run {
-        backend,
-        prompt,
-        timeout_secs,
-    } = command;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+    if let AgentCommand::Profile { command } = command {
+        return super::agent_profile::execute(command).await;
+    }
+    if let AgentCommand::Invoke {
+        profile_id,
+        project_id,
+        message,
+        token_env,
+    } = command
+    {
+        return super::agent_invoke::execute(profile_id, project_id, message, token_env).await;
+    }
+    dispatch(command, super::agent_native::execute).await
+}
+
+/// Select native before any ACP-specific configuration; injection remains crate-private.
+/// Chọn native trước mọi cấu hình riêng ACP; injection chỉ dùng trong crate.
+pub(crate) async fn dispatch<F, Fut>(command: AgentCommand, native: F) -> Result<()>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let (backend, prompt, timeout_secs) = match command {
+        AgentCommand::Profile { .. } => {
+            unreachable!("profile command is handled before native dispatch")
+        }
+        AgentCommand::Invoke { .. } => {
+            unreachable!("invoke command is handled before native dispatch")
+        }
+        AgentCommand::Run {
+            backend,
+            prompt,
+            timeout_secs,
+        } => (backend, prompt, timeout_secs),
+        AgentCommand::NativeAcceptance {
+            binary_sha256,
+            source_manifest_sha256,
+            source_manifest,
+            provider_config,
+            max_cost_microusd,
+            provider_budget_reference,
+            live,
+        } => {
+            return super::native_acceptance::execute(
+                binary_sha256,
+                source_manifest_sha256,
+                source_manifest,
+                provider_config,
+                max_cost_microusd,
+                provider_budget_reference,
+                live,
+            )
+            .await;
+        }
+    };
     validate_prompt(&prompt)?;
+    if backend == "native-anthropic" {
+        return native(prompt, timeout_secs).await;
+    }
+    if backend == "claude"
+        && let Some(code) = std::env::var_os("FORGERUST_CLAUDE_CODE")
+    {
+        super::agent_contract::validate_claude_code(Path::new(&code)).await?;
+        // A valid version alone never admits the unimplemented Claude discovery/runner profile.
+        // Version hợp lệ không tự cấp profile discovery/runner Claude chưa triển khai.
+        super::agent_contract::ClaudeDiscoveryPolicy::forge_rust()
+            .require_adapter_evidence(false)?;
+        return Err(
+            "profile_unavailable[claude]: discovery and runner contract not verified".into(),
+        );
+    }
     let profile = DirectProfile::from_environment(&backend)?;
     let executable = adapter_executable(&backend)?;
     if backend == "codex"
@@ -53,7 +123,9 @@ pub async fn execute(command: AgentCommand) -> Result<()> {
             return Err("runner_unavailable".into());
         }
         let cancel = async {
-            let _ = tokio::signal::ctrl_c().await;
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tracing::info!(target:"forgerust::agent",ctrl_c_received=true,"acp_terminal_interrupt");
+            }
         };
         return supervised_isolated(
             runner,

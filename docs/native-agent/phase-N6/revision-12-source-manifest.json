@@ -1,0 +1,113 @@
+{
+  "revision": "N6-R12",
+  "date": "2026-12-13",
+  "binary": {
+    "path": "target/debug/forgerust",
+    "sha256": "sha256:9eab88c527446bb7c6e0472250e140716ec5178da23c151093e910c29501ffff",
+    "scope": "Production build artifact; live NOT RUN"
+  },
+  "inputs": [
+    {
+      "path": "Cargo.toml",
+      "sha256": "sha256:40b8ef0b0cec534a684713a5726159c568b9ba9fe74c255d6a101e268912f00e"
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "sha256:f52412d4de2ff430b7f27a2cc3ff4df53e8e5b339f50d27f8ca2de8c0d0fd354"
+    },
+    {
+      "path": "src/cli/command.rs",
+      "sha256": "sha256:45176dbb85a73df70959b088df0ada506a2b2d06d6ee977544d11fd9134b37c5"
+    },
+    {
+      "path": "src/cli/commands/agent.rs",
+      "sha256": "sha256:a02a18c03dcad25fcc29ea6335a0bf665c238661dfcea09db1260de862fef45f"
+    },
+    {
+      "path": "src/cli/commands/agent_native.rs",
+      "sha256": "sha256:46f253d217041323b4f5f561140dd8e7760a08461a9665a7068e001b5ff41a7f"
+    },
+    {
+      "path": "src/cli/commands/mod.rs",
+      "sha256": "sha256:0ef930cae8b0ada528926b7c0a39f6be5be6fd0a38f750ea85bf2c9f8630a2eb"
+    },
+    {
+      "path": "src/cli/commands/native_acceptance.rs",
+      "sha256": "sha256:8b656e18c827321502773f7960f1ea64af094f341701b847c53226c3c591a4d0"
+    },
+    {
+      "path": "src/lib.rs",
+      "sha256": "sha256:0f27f7b4cb0eca4dabee1e74d7177620a197bdbee4b6453ee225433166c61e2e"
+    },
+    {
+      "path": "src/modules/agent/acceptance.rs",
+      "sha256": "sha256:8c6d2be7bab481066d80b641c57abd460cd38cb9282aee31d95d0592adfcd201"
+    },
+    {
+      "path": "src/modules/agent/cancel_evidence.rs",
+      "sha256": "sha256:fc345ffbdff35e04d453ee67a18389f3f9c278ad78d09b8d367a56cf5452eb65"
+    },
+    {
+      "path": "src/modules/agent/host_evidence.rs",
+      "sha256": "sha256:1ebc54a829819fae7a333c2d364e61b588442574dc62d85e30bc15a19d027f29"
+    },
+    {
+      "path": "src/modules/agent/host_evidence/tests.rs",
+      "sha256": "sha256:1d02f4d0f015d153423393c568cc2b2eb90955aa8696a914f1bbcd634d5d83ec"
+    },
+    {
+      "path": "src/modules/agent/live_runner.rs",
+      "sha256": "sha256:8553795d4e684187260219b9991855444052a7db5420ad5192c7b960c49df443"
+    },
+    {
+      "path": "src/modules/agent/live_runner_tests.rs",
+      "sha256": "sha256:8e1ce4ea49a990c4ab05ff3a8f1b5a3841680eb94b6a439acd4c21f31f2fa985"
+    },
+    {
+      "path": "src/modules/agent/observer.rs",
+      "sha256": "sha256:8d7c51a4e3e510707b7b6bb76e2d0a5ddfd4032a5a594bc3d3336147b7163f94"
+    },
+    {
+      "path": "src/modules/agent/provider_policy.rs",
+      "sha256": "sha256:faa9877e33a1dc7fed9d035d5f6ce96794a4b4d501aa5a92fea37c3dff544d57"
+    },
+    {
+      "path": "src/modules/agent/supervisor.rs",
+      "sha256": "sha256:d39ab1568437cede84052ab6b41c2368deba14c26be4c0dc8e840ca52c2f3b82"
+    },
+    {
+      "path": "src/modules/agent/supervisor_tests.rs",
+      "sha256": "sha256:b04b48af2b85f8a9de030331743cc6beec69c342310be1eaaf7c439c4d8e42e5"
+    },
+    {
+      "path": "src/modules/agent/staged_evidence.rs",
+      "sha256": "sha256:4b2b24335206dd2e7bed235ede0f33ac1ae955a46e4c6e578f4d4bc4633e1922"
+    },
+    {
+      "path": "src/modules/agent/anthropic.rs",
+      "sha256": "sha256:15995ab46cc321d22278851b4ba9a8782726e1fc10278ebf04b2d0adc2d0c63e"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests.rs",
+      "sha256": "sha256:2656d14c54100f53939c3ea86ceaa1e0e84defb22514972e4485e7fd701eb3c7"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n12.rs",
+      "sha256": "sha256:6739884bb6e50b04e6fa11060f50c624d55061b8f76423c83dd7f22c5cceec55"
+    },
+    {
+      "path": "src/modules/files/agent_workspace.rs",
+      "sha256": "sha256:93691f207f0376a773d5408fd866c623130b605ef9ee97764928dface7d567d4"
+    },
+    {
+      "path": "src/modules/mcp/native_operation.rs",
+      "sha256": "sha256:76d4d758a4e2852932672ddebb8f49425c66b6e52ec898b3918e916449480ae8"
+    },
+    {
+      "path": "tests/agent_native_cli.rs",
+      "sha256": "sha256:d2ce978c1730924339df73316621fab5489a1d2511841717eb8078c1e6e90370"
+    }
+  ],
+  "note": "FileService hashes for R12-relevant cumulative inputs; not all content is new R12 work. No secrets, raw prompts, tool payloads or transcripts.",
+  "live": "NOT RUN; separate exact-manifest operator consent required"
+}

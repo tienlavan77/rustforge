@@ -27,6 +27,10 @@ pub fn create_router(state: AppState) -> Router {
         .merge(skills::routes::routes(state.clone()))
         .merge(http::routes(state.clone()))
         .merge(mcp_admin::routes(state.clone()))
+        .merge(crate::modules::agent_profiles::routes(state.clone()))
+        .merge(crate::modules::chat_sessions::handler::routes(
+            state.clone(),
+        ))
         .merge(create_admin_router(state.clone()))
         // Apply request ID middleware.
         // Áp dụng middleware quản lý Request ID.

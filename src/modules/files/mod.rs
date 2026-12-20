@@ -3,8 +3,10 @@
 
 pub(crate) mod agent_workspace;
 pub mod checksum;
+mod cli_auth;
 pub mod error;
 pub mod excerpt;
+pub(crate) mod logging;
 pub mod model;
 pub mod path_policy;
 pub(crate) mod search;

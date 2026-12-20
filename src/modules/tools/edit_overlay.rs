@@ -119,7 +119,48 @@ impl Default for EditWorkspace {
     }
 }
 
+/// Read-only test probe retains storage, never an owner, lease, or mutation capability.
+/// Probe test chỉ đọc giữ storage, không owner, lease hoặc quyền mutation.
+#[cfg(test)]
+pub(crate) type DiscardProbe = Arc<dyn Fn() -> Result<bool, &'static str> + Send + Sync>;
+
 impl EditWorkspace {
+    /// Return the exact generation and fingerprint required for a guarded host commit.
+    /// Trả generation và fingerprint chính xác bắt buộc cho host commit có guard.
+    pub async fn review_fingerprint(
+        &self,
+        files: &FileService,
+        project_id: u64,
+        id: &str,
+    ) -> Result<serde_json::Value, EditWorkspaceError> {
+        let status = self.status(project_id, id)?;
+        let diff = self.diff(files, project_id, id, None).await?;
+        if diff["truncated"] == true {
+            return Err(EditWorkspaceError::QuotaExceeded);
+        }
+        let bytes = serde_json::to_vec(&(status.version, &diff))
+            .map_err(|_| EditWorkspaceError::Conflict)?;
+        Ok(serde_json::json!({
+            "workspace_id": id,
+            "generation": status.version,
+            "fingerprint": format!("sha256:{:x}", Sha256::digest(bytes)),
+            "diff": diff
+        }))
+    }
+    /// Inspect the exact entry directly even after revoke; errors never mean discarded.
+    /// Xem trực tiếp entry chính xác kể cả sau revoke; lỗi không có nghĩa đã discard.
+    #[cfg(test)]
+    pub(crate) fn discard_probe(&self, project: u64, id: String, path: String) -> DiscardProbe {
+        let storage = self.workspaces.clone();
+        Arc::new(move || {
+            let guard = storage.read().map_err(|_| "probe_poisoned")?;
+            match guard.get(&id) {
+                Some(w) if w.project_id == project => Ok(w.entries.contains_key(&path)),
+                Some(_) => Err("probe_project_mismatch"),
+                None => Ok(false),
+            }
+        })
+    }
     /// Create a session-owned store with bounded bytes, paths and idle lifetime.
     /// Tạo kho thuộc session với giới hạn bytes, paths và thời gian idle.
     pub fn new() -> Self {
@@ -202,9 +243,23 @@ impl EditWorkspace {
         self.checked_snapshot(project_id, id).unwrap_or_default()
     }
 
-    /// Publish an entire candidate exactly once if its owner, state and generation still match.
-    /// Publish toàn bộ candidate đúng một lần khi owner, state và generation vẫn khớp.
+    /// Publish under native cancellation serialization and the workspace generation boundary.
+    /// Publish dưới serialization cancel native và boundary generation workspace.
     fn publish(
+        &self,
+        project_id: u64,
+        id: &str,
+        candidate: Workspace,
+    ) -> Result<WorkspaceStatus, EditWorkspaceError> {
+        crate::modules::mcp::native_operation::publication(|| {
+            self.publish_checked(project_id, id, candidate)
+        })
+        .map_err(|_| EditWorkspaceError::Inactive)?
+    }
+
+    /// Keep publication atomic under the existing workspace lock; callers already hold native gate.
+    /// Giữ publication nguyên tử dưới lock workspace hiện có; caller đã giữ native gate.
+    fn publish_checked(
         &self,
         project_id: u64,
         id: &str,
@@ -310,6 +365,8 @@ impl EditWorkspace {
             return Err(EditWorkspaceError::Conflict);
         }
         Self::replace(&mut candidate, path, base, Some(content));
+        #[cfg(test)]
+        crate::modules::mcp::native_operation::publication_barrier().await;
         self.publish(project_id, id, candidate)
     }
 
@@ -600,13 +657,29 @@ impl EditWorkspace {
         Ok(status_of(id, w))
     }
 
+    /// Observe one exact entry without disk access or relaxing workspace project scope.
+    /// Quan sát một entry chính xác không đọc disk hoặc nới scope project workspace.
+    pub(crate) fn entry_observation(
+        &self,
+        project: u64,
+        id: &str,
+        path: &str,
+    ) -> Result<Option<bool>, ()> {
+        let guard = self.workspaces.read().map_err(|_| ())?;
+        match guard.get(id) {
+            Some(w) if w.project_id == project => Ok(Some(w.entries.contains_key(path))),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    }
+
     /// Remove only active RAM staging; committing or recovery-required state cannot be discarded.
     /// Chỉ xóa staging RAM Active; không discard state committing hoặc recovery-required.
     pub fn discard(&self, project_id: u64, id: &str) -> Result<(), EditWorkspaceError> {
         let mut guard = self
             .workspaces
             .write()
-            .expect("edit workspace lock poisoned");
+            .map_err(|_| EditWorkspaceError::Conflict)?;
         let w = guard.get(id).ok_or(EditWorkspaceError::NotFound)?;
         if w.project_id != project_id {
             return Err(EditWorkspaceError::ProjectMismatch);

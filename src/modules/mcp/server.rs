@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::registry::{
     ToolCapability, ToolDefinition, ToolHandler, ToolInvocationGuard, ToolPolicy, ToolRegistry,
-    ToolSnapshot, ToolStatus, schema_hash,
+    ToolSnapshot, ToolStatus, handler_key, schema_hash,
 };
 use crate::modules::{
     skills::{
@@ -147,7 +147,7 @@ impl Session {
 
     /// Return the immutable project binding for live policy evaluation.
     /// Trả project binding bất biến để đánh giá policy hiện hành.
-    pub(super) fn project_id(&self) -> Option<u64> {
+    pub(crate) fn project_id(&self) -> Option<u64> {
         self.project_id
     }
 
@@ -294,7 +294,13 @@ pub(super) async fn agent_profile_session(
         visible.contains(name)
             && matches!(
                 name.as_str(),
-                "file_read" | "code_read" | "code_search" | "code_grep"
+                "file_read"
+                    | "code_read"
+                    | "code_search"
+                    | "code_grep"
+                    | "skills_discover"
+                    | "skills_load"
+                    | "skills_discover_and_load"
             )
             || (visible.contains(name)
                 && staged
@@ -318,9 +324,27 @@ pub(super) async fn agent_profile_session(
     Ok((registry, session))
 }
 
+/// Bind a chat registry snapshot without allocating an edit workspace until edit_begin.
+/// Bind snapshot registry chat, chỉ tạo workspace chỉnh sửa khi edit_begin.
+pub(super) async fn agent_chat_session(
+    pool: &MySqlPool,
+    project_id: u64,
+) -> io::Result<(ToolRegistry, Session)> {
+    let (registry, mut session) = agent_reader_session(pool, project_id).await?;
+    let visible = super::persistence::stdio_visible_names(pool, Some(project_id))
+        .await
+        .map_err(|_| io::Error::other("MCP chat policy unavailable"))?;
+    session.snapshot = registry.snapshot(&skill_policy());
+    session
+        .snapshot
+        .tools
+        .retain(|name, _| visible.contains(name) && super::chat_capabilities::is_chat_tool(name));
+    Ok((registry, session))
+}
+
 /// Expose only trusted session-owned edit state to the host controller.
 /// Chỉ cấp trạng thái edit thuộc session tin cậy cho controller host.
-pub(super) fn agent_workspace(session: &Session) -> (Arc<EditWorkspace>, Option<String>) {
+pub(crate) fn agent_workspace(session: &Session) -> (Arc<EditWorkspace>, Option<String>) {
     (
         session.edit_workspace.clone(),
         session.active_workspace_id.clone(),
@@ -353,6 +377,7 @@ pub(super) async fn agent_reader_request(
             "provider_credential",
         ];
         if denied.iter().any(|name| arguments.get(name).is_some()) {
+            tracing::warn!(target = "forgerust::tools", project_id = ?session.project_id, error_code = -32602, error_kind = "scope_override_denied", "tool request rejected before dispatch");
             return Some(error(
                 request["id"].clone(),
                 -32602,
@@ -360,6 +385,7 @@ pub(super) async fn agent_reader_request(
             ));
         }
         if serde_json::to_vec(arguments).map_or(true, |bytes| bytes.len() > 32 * 1024) {
+            tracing::warn!(target = "forgerust::tools", project_id = ?session.project_id, error_code = -32602, error_kind = "argument_limit_exceeded", "tool request rejected before dispatch");
             return Some(error(
                 request["id"].clone(),
                 -32602,
@@ -380,6 +406,9 @@ pub(super) async fn agent_reader_request(
                 | "apply_patch"
                 | "edit_commit"
                 | "edit_discard"
+                | "edit_review"
+                | "cargo"
+                | "git"
         ) && !session.snapshot.tools.contains_key(name)
         {
             return Some(error(request["id"].clone(), -32000, "capability_denied"));
@@ -474,6 +503,7 @@ pub(super) fn skill_policy() -> ToolPolicy {
             ToolCapability::CodeRead,
             ToolCapability::CodeGrep,
             ToolCapability::EditWorkspace,
+            ToolCapability::Execution,
         ],
     }
 }
@@ -559,6 +589,11 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
             vec![ToolCapability::EditWorkspace],
         ),
         (
+            "edit_review",
+            ToolHandler::EditReview,
+            vec![ToolCapability::EditWorkspace],
+        ),
+        (
             "edit_commit",
             ToolHandler::EditCommit,
             vec![ToolCapability::EditWorkspace],
@@ -568,6 +603,8 @@ pub(super) fn builtin_definitions() -> Vec<ToolDefinition> {
             ToolHandler::EditDiscard,
             vec![ToolCapability::EditWorkspace],
         ),
+        ("cargo", ToolHandler::Cargo, vec![ToolCapability::Execution]),
+        ("git", ToolHandler::Git, vec![ToolCapability::Execution]),
     ]
     .into_iter()
     .map(|(name, handler, capabilities)| {
@@ -608,6 +645,9 @@ pub(super) fn bootstrap_registry() -> ToolRegistry {
                 | "apply_patch"
                 | "edit_commit"
                 | "edit_discard"
+                | "edit_review"
+                | "cargo"
+                | "git"
         )
     }))
     .expect("trusted MCP catalog must be valid")
@@ -687,7 +727,14 @@ pub(super) async fn handle_request(
                 id,
                 json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
             ),
-            Err((code, kind)) => error(id, code, kind),
+            Err((code, kind)) => {
+                let mut response = error(id, code, kind);
+                if let Some(name @ ("cargo" | "git")) = request["params"]["name"].as_str() {
+                    let guide = format!("src/modules/tools/tool-usage/{name}.md");
+                    response["error"]["data"] = json!({"usage_ref":guide,"instruction":format!("Read {guide} before retrying with corrected arguments")});
+                }
+                response
+            }
         },
         _ => error(id, -32601, "method_not_found"),
     })
@@ -769,10 +816,25 @@ fn tool(name: &str) -> Value {
             json!({"patch":{"type":"string","minLength":1,"maxLength":262144}}),
             json!(["patch"]),
         ),
-        "edit_commit" => (
-            "Commit the active workspace through the project file boundary.",
+        "edit_review" => (
+            "Return the exact bounded diff, generation and fingerprint required for guarded commit.",
             json!({}),
             json!([]),
+        ),
+        "edit_commit" => (
+            "Commit only the active workspace generation and fingerprint returned by edit_review.",
+            json!({"generation":{"type":"integer","minimum":0},"fingerprint":{"type":"string","minLength":71,"maxLength":71}}),
+            json!(["generation", "fingerprint"]),
+        ),
+        "cargo" => (
+            "Run an allowlisted Cargo action in the bound project root. Read src/modules/tools/tool-usage/cargo.md after invalid arguments.",
+            json!({"action":{"type":"string","enum":["fmt","check","test","build","clippy"]},"check":{"type":"boolean"},"all":{"type":"boolean"},"all_features":{"type":"boolean"},"filter":{"type":"string","maxLength":256},"target":{"type":"string","enum":["lib","bin","bins","all-targets"]},"bin":{"type":"string","maxLength":128},"test":{"type":"string","maxLength":128},"test_threads":{"type":"integer","minimum":1,"maximum":16},"nocapture":{"type":"boolean"}}),
+            json!(["action"]),
+        ),
+        "git" => (
+            "Run an allowlisted Git action in the bound project root. Read src/modules/tools/tool-usage/git.md after invalid arguments.",
+            json!({"action":{"type":"string","enum":["status","diff","log","branch","show","commit","push"]},"path":{"type":"string","maxLength":512},"limit":{"type":"integer","minimum":1,"maximum":50},"revision":{"type":"string","maxLength":128},"message":{"type":"string","maxLength":200},"remote":{"type":"string","enum":["origin"]},"branch":{"type":"string","maxLength":128},"expected_head":{"type":"string","maxLength":128}}),
+            json!(["action"]),
         ),
         "edit_discard" => (
             "Discard the active workspace without changing disk.",
@@ -926,18 +988,73 @@ pub(super) fn admit_tool(
     Ok((handler, registry.acquire(name).map_err(registry_error)?))
 }
 
-/// Execute a leased tool against the session project and discovery evidence.
-/// Thực thi tool có lease theo project và bằng chứng tìm kiếm của phiên.
+/// Execute a leased, project-bound tool after the native cancellation admission gate.
+/// Thực thi tool có lease đúng project sau gate admission cancellation native.
 async fn run_tool(
     pool: &MySqlPool,
     session: &mut Session,
     params: &Value,
     admit: impl FnOnce(&Session, &Value) -> Result<(ToolHandler, ToolInvocationGuard), ToolError>,
 ) -> Result<Value, ToolError> {
+    let started = std::time::Instant::now();
+    let tool = params["name"]
+        .as_str()
+        .unwrap_or("<invalid>")
+        .chars()
+        .take(128)
+        .collect::<String>();
+    let project_id = session.project_id;
+    let input_bytes = serde_json::to_vec(&params["arguments"]).map_or(0, |b| b.len());
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let span = tracing::info_span!(target: "forgerust::tools", "tool_execution", %operation_id, %tool, ?project_id);
+    use tracing::Instrument;
+    async {
+        tracing::info!(target: "forgerust::tools", input_bytes, "tool input received");
+        let result = run_tool_inner(pool, session, params, admit).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(output) => tracing::info!(target: "forgerust::tools", elapsed_ms, output_bytes = serde_json::to_vec(output).map_or(0, |b| b.len()), "tool output ready"),
+            Err((code, kind)) => tracing::warn!(target: "forgerust::tools", elapsed_ms, error_code = code, error_kind = kind, "tool execution failed"),
+        }
+        result
+    }.instrument(span).await
+}
+
+/// Run admission and tool handlers; the outer wrapper records every returned failure.
+/// Chạy admission và handler; wrapper ngoài ghi mọi lỗi trả về.
+async fn run_tool_inner(
+    pool: &MySqlPool,
+    session: &mut Session,
+    params: &Value,
+    admit: impl FnOnce(&Session, &Value) -> Result<(ToolHandler, ToolInvocationGuard), ToolError>,
+) -> Result<Value, ToolError> {
     let (handler, _invocation) = admit(session, params)?;
+    super::native_operation::tool_admitted().map_err(|_| (-32000, "native_cancelled"))?;
+    #[cfg(test)]
+    if matches!(handler, ToolHandler::FileRead) {
+        super::native_operation::read_barrier()
+            .await
+            .map_err(|_| (-32000, "native_cancelled"))?;
+    }
     let args = &params["arguments"];
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     let number = |key: &str, default: u16| args[key].as_u64().map_or(default, |n| n as u16);
+    if matches!(handler, ToolHandler::Cargo | ToolHandler::Git) {
+        let project_id = session
+            .project_id
+            .ok_or((-32000, "project_context_required"))?;
+        let files = crate::modules::files::service::FileService::new(pool.clone());
+        let name = handler_key(handler);
+        return Ok(
+            match crate::modules::tools::execution::run(pool, &files, project_id, name, args).await
+            {
+                Ok(value) => value,
+                Err(kind) => {
+                    json!({"isError":true,"error_code":kind,"usage_ref":format!("src/modules/tools/tool-usage/{name}.md"),"message":format!("{kind}; read src/modules/tools/tool-usage/{name}.md before retrying with corrected arguments")})
+                }
+            },
+        );
+    }
     if matches!(
         handler,
         ToolHandler::EditBegin
@@ -947,6 +1064,7 @@ async fn run_tool(
             | ToolHandler::WriteFile
             | ToolHandler::DeleteFile
             | ToolHandler::ApplyPatch
+            | ToolHandler::EditReview
             | ToolHandler::EditCommit
             | ToolHandler::EditDiscard
     ) {
@@ -1062,14 +1180,40 @@ async fn run_tool(
                     .await
                     .map_err(edit_workspace_error);
             }
+            ToolHandler::EditReview => {
+                let id = session
+                    .workspace_id()
+                    .ok_or((-32000, "workspace_required"))?;
+                return session
+                    .edit_workspace
+                    .review_fingerprint(&files, project_id, id)
+                    .await
+                    .map_err(edit_workspace_error);
+            }
             ToolHandler::EditCommit => {
                 let id = session
                     .workspace_id()
                     .ok_or((-32000, "workspace_required"))?
                     .to_owned();
+                let generation = args["generation"]
+                    .as_u64()
+                    .ok_or((-32602, "generation_required"))?;
+                let fingerprint = args["fingerprint"]
+                    .as_str()
+                    .ok_or((-32602, "fingerprint_required"))?;
+                let review = session
+                    .edit_workspace
+                    .review_fingerprint(&files, project_id, &id)
+                    .await
+                    .map_err(edit_workspace_error)?;
+                if review["generation"].as_u64() != Some(generation)
+                    || review["fingerprint"].as_str() != Some(fingerprint)
+                {
+                    return Err((-32000, "edit_review_stale"));
+                }
                 let committed = session
                     .edit_workspace
-                    .commit(&files, project_id, &id)
+                    .commit_expected(&files, project_id, &id, generation)
                     .await
                     .map_err(edit_workspace_error)?;
                 // Disk success hands retry to the durable receipt, never to a dangling RAM binding.

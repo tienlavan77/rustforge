@@ -1,0 +1,3 @@
+# Exclude runtime state from development file watchers and recursive searches.
+# Bỏ qua dữ liệu runtime trong watcher phát triển và tìm kiếm đệ quy.
+/.forgerust/

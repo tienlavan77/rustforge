@@ -327,10 +327,16 @@ fn collect_symbols(node: Node<'_>, path: &str, source: &[u8], symbols: &mut Vec<
             .or_else(|| node.child_by_field_name("declarator"))
         {
             let name = name.utf8_text(source).unwrap_or("<anonymous>").to_string();
+            let mut symbol_key = scoped_symbol_key(node, path, &name, source);
+            // Preserve overloads, accessors and legal duplicate declarations without dropping evidence.
+            // Giữ overload, accessor và declaration trùng hợp lệ, không bỏ evidence.
+            if symbols.iter().any(|symbol| symbol.symbol_key == symbol_key) {
+                symbol_key.push_str(&format!("@{}", node.start_byte()));
+            }
             symbols.push(SymbolIndex {
                 project_id: 0,
                 file_id: 0,
-                symbol_key: format!("{path}::{name}"),
+                symbol_key,
                 name,
                 kind: symbol_kind.to_string(),
                 start_line: Some(node.start_position().row as u32 + 1),
@@ -345,6 +351,41 @@ fn collect_symbols(node: Node<'_>, path: &str, source: &[u8], symbols: &mut Vec<
     for child in node.children(&mut cursor) {
         collect_symbols(child, path, source, symbols);
     }
+}
+
+/// Derive identity from lexical AST owners, including anonymous blocks and callable scopes.
+/// Suy identity từ owner AST lexical, gồm block và scope callable vô danh.
+fn scoped_symbol_key(node: Node<'_>, path: &str, name: &str, source: &[u8]) -> String {
+    let mut owners = Vec::new();
+    let mut parent = node.parent();
+    while let Some(owner) = parent {
+        if matches!(
+            owner.kind(),
+            "class_declaration"
+                | "class_definition"
+                | "class"
+                | "function_declaration"
+                | "function_definition"
+                | "function_expression"
+                | "arrow_function"
+                | "method_definition"
+                | "method_declaration"
+                | "namespace_definition"
+                | "internal_module"
+                | "statement_block"
+        ) {
+            let label = owner
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("<{}@{}>", owner.kind(), owner.start_byte()));
+            owners.push(label);
+        }
+        parent = owner.parent();
+    }
+    owners.reverse();
+    owners.push(name.to_owned());
+    format!("{path}::{}", owners.join("::"))
 }
 
 /// Extract the nearest preceding comment as a bilingual symbol summary.

@@ -20,6 +20,29 @@ pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrateError> {
 
 /// Require the exact successful migration set without granting runtime DDL access.
 /// Yêu cầu đúng tập migration thành công mà không cấp quyền DDL cho tiến trình server.
+#[cfg(test)]
+mod tests {
+    use super::MIGRATOR;
+
+    /// Ensure every release binary embeds the binding/timeline migration.
+    /// Bảo đảm mọi binary release đều nhúng migration binding/timeline.
+    #[test]
+    fn embeds_chat_binding_timeline_migrations() {
+        assert!(
+            MIGRATOR
+                .iter()
+                .any(|migration| migration.version == 20261217000100)
+        );
+        assert!(
+            MIGRATOR
+                .iter()
+                .any(|migration| migration.version == 20261217000200)
+        );
+    }
+}
+
+/// Require the exact successful migration set without granting runtime DDL access.
+/// Yêu cầu đúng tập migration thành công mà không cấp runtime DDL.
 pub async fn verify_migrations(pool: &MySqlPool) -> Result<(), MigrateError> {
     let mut conn = pool.acquire().await?;
     if let Some(version) = conn.dirty_version().await? {

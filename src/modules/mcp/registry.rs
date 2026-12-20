@@ -23,6 +23,7 @@ pub enum ToolCapability {
     CodeRead,
     CodeGrep,
     EditWorkspace,
+    Execution,
 }
 
 /// Lifecycle status controlling whether a tool can receive invocations.
@@ -57,6 +58,9 @@ pub enum ToolHandler {
     ApplyPatch,
     EditCommit,
     EditDiscard,
+    EditReview,
+    Cargo,
+    Git,
 }
 
 /// Resolve only handlers compiled into the trusted ForgeRust binary.
@@ -79,6 +83,9 @@ pub fn handler_from_key(key: &str) -> Option<ToolHandler> {
         "apply_patch" => Some(ToolHandler::ApplyPatch),
         "edit_commit" => Some(ToolHandler::EditCommit),
         "edit_discard" => Some(ToolHandler::EditDiscard),
+        "edit_review" => Some(ToolHandler::EditReview),
+        "cargo" => Some(ToolHandler::Cargo),
+        "git" => Some(ToolHandler::Git),
         _ => None,
     }
 }
@@ -103,6 +110,9 @@ pub fn handler_key(handler: ToolHandler) -> &'static str {
         ToolHandler::ApplyPatch => "apply_patch",
         ToolHandler::EditCommit => "edit_commit",
         ToolHandler::EditDiscard => "edit_discard",
+        ToolHandler::EditReview => "edit_review",
+        ToolHandler::Cargo => "cargo",
+        ToolHandler::Git => "git",
     }
 }
 
@@ -131,6 +141,9 @@ pub struct ToolDescriptor {
     pub input_schema: Value,
     pub schema_hash: String,
     pub capabilities: Vec<ToolCapability>,
+    /// Project-relative usage guide for invalid-argument recovery.
+    /// Hướng dẫn project-relative để agent sửa tham số khi lỗi.
+    pub usage_ref: String,
 }
 
 /// Policy describing capabilities granted to a session.
@@ -610,8 +623,15 @@ impl ToolDefinition {
             input_schema: self.input_schema.clone(),
             schema_hash: self.schema_hash.clone(),
             capabilities: self.capabilities.clone(),
+            usage_ref: tool_usage_ref(&self.name),
         }
     }
+}
+
+/// Return the fixed project-relative usage guide for a tool.
+/// Trả usage guide project-relative cố định cho một tool.
+fn tool_usage_ref(name: &str) -> String {
+    format!("src/modules/tools/tool-usage/{name}.md")
 }
 
 /// Compute the canonical JSON schema hash used for compatibility evidence.

@@ -1,0 +1,133 @@
+{
+  "revision": "N6-R14",
+  "date": "2026-12-13",
+  "binary": {
+    "path": "target/debug/forgerust",
+    "sha256": "sha256:2fe27b5564a9ff1870f7855733b32b73723cba92828e92f1606683444275aa52"
+  },
+  "inputs": [
+    {
+      "path": "Cargo.toml",
+      "sha256": "sha256:cc2e0dafcfa62be7bd0ada53623d6b1a8ac32e998244b4fbd8c8768c2354a3f8"
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "sha256:6500a95de5b1f4e5285633ac644932bdcbf05082d67450305a140b4af7938b3f"
+    },
+    {
+      "path": "src/cli/command.rs",
+      "sha256": "sha256:4f13dfa90832aec281e64058e119f0437fc8b2303c88b396c38b905c8e61213b"
+    },
+    {
+      "path": "src/cli/commands/agent.rs",
+      "sha256": "sha256:a06b907f0abacc9f66452ffbc7d0510156bc01b1ef11286b423dba63ddcf2a34"
+    },
+    {
+      "path": "src/cli/commands/agent_native.rs",
+      "sha256": "sha256:46f253d217041323b4f5f561140dd8e7760a08461a9665a7068e001b5ff41a7f"
+    },
+    {
+      "path": "src/cli/commands/mod.rs",
+      "sha256": "sha256:0ef930cae8b0ada528926b7c0a39f6be5be6fd0a38f750ea85bf2c9f8630a2eb"
+    },
+    {
+      "path": "src/cli/commands/native_acceptance.rs",
+      "sha256": "sha256:f149b4ca9766bdf89c2f3c70ffec5d3c1b2bb0daf15d47de95a9f64788e5cb7b"
+    },
+    {
+      "path": "src/lib.rs",
+      "sha256": "sha256:0f27f7b4cb0eca4dabee1e74d7177620a197bdbee4b6453ee225433166c61e2e"
+    },
+    {
+      "path": "src/modules/agent/acceptance.rs",
+      "sha256": "sha256:8c6d2be7bab481066d80b641c57abd460cd38cb9282aee31d95d0592adfcd201"
+    },
+    {
+      "path": "src/modules/agent/cancel_evidence.rs",
+      "sha256": "sha256:fc345ffbdff35e04d453ee67a18389f3f9c278ad78d09b8d367a56cf5452eb65"
+    },
+    {
+      "path": "src/modules/agent/host_evidence.rs",
+      "sha256": "sha256:1ebc54a829819fae7a333c2d364e61b588442574dc62d85e30bc15a19d027f29"
+    },
+    {
+      "path": "src/modules/agent/host_evidence/tests.rs",
+      "sha256": "sha256:1d02f4d0f015d153423393c568cc2b2eb90955aa8696a914f1bbcd634d5d83ec"
+    },
+    {
+      "path": "src/modules/agent/live_runner.rs",
+      "sha256": "sha256:ca2f5df191101200edf169fb584372032141e9a88067752d3bf89f5f2ba583cd"
+    },
+    {
+      "path": "src/modules/agent/live_runner_tests.rs",
+      "sha256": "sha256:d21b6a862d196d20d6b84ff32e644936032f867a7b00f7ffbe0c2147365d6efe"
+    },
+    {
+      "path": "src/modules/agent/observer.rs",
+      "sha256": "sha256:8d7c51a4e3e510707b7b6bb76e2d0a5ddfd4032a5a594bc3d3336147b7163f94"
+    },
+    {
+      "path": "src/modules/agent/provider_policy.rs",
+      "sha256": "sha256:faa9877e33a1dc7fed9d035d5f6ce96794a4b4d501aa5a92fea37c3dff544d57"
+    },
+    {
+      "path": "src/modules/agent/supervisor.rs",
+      "sha256": "sha256:d39ab1568437cede84052ab6b41c2368deba14c26be4c0dc8e840ca52c2f3b82"
+    },
+    {
+      "path": "src/modules/agent/supervisor_tests.rs",
+      "sha256": "sha256:b04b48af2b85f8a9de030331743cc6beec69c342310be1eaaf7c439c4d8e42e5"
+    },
+    {
+      "path": "src/modules/agent/staged_evidence.rs",
+      "sha256": "sha256:4b2b24335206dd2e7bed235ede0f33ac1ae955a46e4c6e578f4d4bc4633e1922"
+    },
+    {
+      "path": "src/modules/agent/anthropic.rs",
+      "sha256": "sha256:15995ab46cc321d22278851b4ba9a8782726e1fc10278ebf04b2d0adc2d0c63e"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests.rs",
+      "sha256": "sha256:2656d14c54100f53939c3ea86ceaa1e0e84defb22514972e4485e7fd701eb3c7"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n12.rs",
+      "sha256": "sha256:6db7f71132adbcd1d3eb912cebb7da25ccc76ae96e8f89f53e6231fe50c16cc7"
+    },
+    {
+      "path": "src/modules/files/agent_workspace.rs",
+      "sha256": "sha256:64c254d73177f0ff74425ce8302edade8d231034bd4d180b3ae51c5769c3d351"
+    },
+    {
+      "path": "src/modules/mcp/native_operation.rs",
+      "sha256": "sha256:76d4d758a4e2852932672ddebb8f49425c66b6e52ec898b3918e916449480ae8"
+    },
+    {
+      "path": "tests/agent_native_cli.rs",
+      "sha256": "sha256:24f800072e59740360c409e94861283d91993ce479fa180cfaad50071476bec5"
+    },
+    {
+      "path": "src/modules/agent/live_runner_r13_tests.rs",
+      "sha256": "sha256:417dc60f0dc9d401f8a3cc08a7051b9a6e50809e694d53e77aefb07b8130c3ff"
+    },
+    {
+      "path": "src/modules/agent/host_authorization.rs",
+      "sha256": "sha256:7151e44370ad4bc2e62ebc6616dc8be69b46be9525cc02c7f4988bd57b3e31d8"
+    },
+    {
+      "path": "tests/fixtures/native-acceptance-inventory.json",
+      "sha256": "sha256:345244c0d43e15cf027e0a6ea3d9f364270dbc43d25770d2015993022678a5e5"
+    },
+    {
+      "path": "migrations/20261213000200_case_sensitive_symbol_keys.up.sql",
+      "sha256": "sha256:489e9235e3bb6761167b2e1534a18d458ef97db77e3fe500bc34e6e066c8c3c4"
+    },
+    {
+      "path": "migrations/20261213000100_native_host_grants.up.sql",
+      "sha256": "sha256:05531df839ccf7356a4adb70f0445ae308058361036ab23faa153d386723a4c8"
+    }
+  ],
+  "budget_microusd": 1000000,
+  "scope": "Current cumulative runner inputs captured after successful cargo build. Bounded inventory, not all repository inputs or reproducible build attestation.",
+  "live": "NOT RUN"
+}

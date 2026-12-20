@@ -8,3 +8,4 @@
 
 # Temporary external repositories and inspection workspaces
 .forgerust/tmp/
+.forgerust/log/

@@ -1,0 +1,22 @@
+CREATE TABLE chat_sessions (
+    id CHAR(12) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    owner_user_id BIGINT UNSIGNED NOT NULL,
+    project_id BIGINT UNSIGNED NOT NULL,
+    profile_id BIGINT UNSIGNED NOT NULL,
+    title VARCHAR(160) NULL,
+    status ENUM('open','closed') NOT NULL DEFAULT 'open',
+    message_file VARCHAR(255) NOT NULL,
+    file_sha256 CHAR(71) NULL,
+    last_sequence BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    pending_sha256 CHAR(71) NULL,
+    pending_sequence BIGINT UNSIGNED NULL,
+    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    closed_at TIMESTAMP(6) NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_chat_sessions_message_file (message_file),
+    KEY idx_chat_sessions_owner_updated (owner_user_id, updated_at),
+    KEY idx_chat_sessions_owner_status (owner_user_id, status),
+    CONSTRAINT chk_chat_sessions_id_hex CHECK (id REGEXP '^[0-9a-f]{12}$'),
+    CONSTRAINT chk_chat_sessions_project CHECK (project_id > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

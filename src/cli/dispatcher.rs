@@ -7,6 +7,33 @@ use crate::cli::command::CliCommand;
 /// Phân phối command CLI tới handler tương ứng.
 pub async fn dispatch(command: CliCommand) {
     match command {
+        CliCommand::Chat {
+            project_id,
+            session_id,
+            command,
+        } => {
+            if let Err(error) =
+                crate::cli::commands::chat_session::execute(project_id, session_id, command).await
+            {
+                eprintln!("Chat session failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Auth { command } => {
+            if let Err(error) = crate::cli::commands::auth::execute(command).await {
+                eprintln!("Login failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::NativeHostChild => {
+            if crate::modules::agent::acceptance::supervisor::child_entry()
+                .await
+                .is_err()
+            {
+                eprintln!("native_host_rejected");
+                std::process::exit(1);
+            }
+        }
         CliCommand::AgentMcpBridge => {
             if crate::modules::mcp::agent_session::run_bridge()
                 .await

@@ -1,3 +1,6 @@
+//! Shared JWT/database principal authentication and HTTP RBAC middleware.
+//! Xác thực principal JWT/database dùng chung và middleware RBAC HTTP.
+
 use axum::{
     extract::State,
     http::{Request, StatusCode, header::AUTHORIZATION},
@@ -38,106 +41,89 @@ pub async fn authenticate_with_app_state(
     authenticate_inner(state.db, state.auth.settings().clone(), request, next).await
 }
 
+/// Authenticate HTTP through the same principal boundary used by the internal native issuer.
+/// Xác thực HTTP qua cùng boundary principal dùng cho issuer native nội bộ.
 async fn authenticate_inner(
     pool: MySqlPool,
     settings: AuthSettings,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let unauthorized = || StatusCode::UNAUTHORIZED.into_response();
-
-    // 1. Đọc Authorization header.
-    // Read the Authorization header.
-    let Some(auth_header) = request
+    let Some(token) = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
     else {
-        return unauthorized();
+        return StatusCode::UNAUTHORIZED.into_response();
     };
-
-    let Some(access_token) = auth_header.strip_prefix("Bearer ") else {
-        return unauthorized();
-    };
-
-    if access_token.trim().is_empty() {
-        return unauthorized();
-    }
-
-    // 2. Xác minh chữ ký và các JWT claims.
-    // Verify JWT signature and claims.
-    let claims = match verify_access_token(access_token, &settings) {
-        Ok(claims) => claims,
-        Err(_) => return unauthorized(),
-    };
-
-    // 3. Chuyển subject thành user ID.
-    // Convert subject into user ID.
-    let Ok(user_id) = claims.sub.parse::<u64>() else {
-        return unauthorized();
-    };
-
-    if user_id == 0 {
-        return unauthorized();
-    }
-
-    // 4. Kiểm tra user tồn tại và đang active.
-    // Ensure the user exists and is active.
-    let user = match sqlx::query_as::<_, (u64, String, String)>(
-        r#"
-        SELECT id, username, email
-        FROM users
-        WHERE id = ?
-          AND is_active = 1
-        LIMIT 1
-        "#,
-    )
-    .bind(user_id)
-    .fetch_optional(&pool)
-    .await
-    {
-        Ok(Some(user)) => user,
-        Ok(None) => return unauthorized(),
-        Err(error) => {
-            tracing::error!("Could not authenticate user: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    match authenticate_principal(&pool, &settings, token).await {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal.user);
         }
-    };
-
-    // 5. Load roles trực tiếp từ database.
-    // Load roles directly from the database.
-    let roles = match sqlx::query_scalar::<_, String>(
-        r#"
-        SELECT r.role_key
-        FROM roles r
-        INNER JOIN user_roles ur ON ur.role_id = r.id
-        WHERE ur.user_id = ?
-        ORDER BY r.name
-        "#,
-    )
-    .bind(user_id)
-    .fetch_all(&pool)
-    .await
-    {
-        Ok(roles) => roles,
-        Err(error) => {
-            tracing::error!("Could not load user roles: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // 6. Gắn authenticated user vào request extensions.
-    // Attach authenticated user to request extensions.
-    request.extensions_mut().insert(AuthenticatedUser {
-        id: user.0,
-        username: user.1,
-        email: user.2,
-        roles,
-    });
-
-    // 7. Chuyển request đến handler tiếp theo.
-    // Forward the request to the next handler.
+        Err(status) => return status.into_response(),
+    }
     next.run(request).await
+}
+
+/// Opaque principal minted only by JWT verification and current MariaDB user/role lookup.
+/// Principal opaque chỉ được tạo bởi xác minh JWT và tra user/role hiện hành trong MariaDB.
+pub(crate) struct VerifiedPrincipal {
+    user: AuthenticatedUser,
+}
+impl VerifiedPrincipal {
+    /// Return the authenticated database identity, never an actor chosen by a request payload.
+    /// Trả identity DB đã xác thực, không nhận actor do payload request chọn.
+    pub(crate) fn actor(&self) -> u64 {
+        self.user.id
+    }
+
+    /// Check database-loaded role membership; JWT roles and caller booleans are not consulted.
+    /// Kiểm tra role nạp từ DB; không dùng role JWT hoặc boolean của caller.
+    pub(crate) fn is_admin(&self) -> bool {
+        self.user
+            .roles
+            .iter()
+            .any(|role| role.eq_ignore_ascii_case("admin"))
+    }
+}
+
+/// Verify credentials and load current user/roles for HTTP and internal native control-plane callers.
+/// Xác minh credential và nạp user/role hiện hành cho HTTP và caller control-plane native nội bộ.
+/// The token is borrowed for verification only and is never retained or printed.
+/// Token chỉ được mượn để xác minh, không giữ lại hoặc in ra.
+pub(crate) async fn authenticate_principal(
+    pool: &MySqlPool,
+    settings: &AuthSettings,
+    token: &str,
+) -> Result<VerifiedPrincipal, StatusCode> {
+    if token.is_empty() || token.len() > 8192 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let claims = verify_access_token(token, settings).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let user_id = claims
+        .sub
+        .parse::<u64>()
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let user = sqlx::query_as::<_, (u64, String, String)>(
+        "SELECT id, username, email FROM users WHERE id=? AND is_active=1 LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
+    let roles = sqlx::query_scalar::<_, String>(
+        "SELECT r.role_key FROM roles r INNER JOIN user_roles ur ON ur.role_id=r.id WHERE ur.user_id=? ORDER BY r.name"
+    ).bind(user_id).fetch_all(pool).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(VerifiedPrincipal {
+        user: AuthenticatedUser {
+            id: user.0,
+            username: user.1,
+            email: user.2,
+            roles,
+        },
+    })
 }
 
 /// Kiểm tra user có role được yêu cầu hay không.

@@ -1,5 +1,5 @@
-//! ACP-owned authenticated loopback MCP endpoints reusing the production Session/registry.
-//! Endpoint MCP loopback xác thực thuộc ACP, tái sử dụng Session/registry production.
+//! Host-owned ACP/native loopback MCP endpoints reusing the production Session and registry.
+//! Endpoint MCP loopback thuộc host ACP/native, tái sử dụng Session và registry production.
 
 use super::{
     agent_edits::{EditContext, HostEditControl},
@@ -24,6 +24,11 @@ use tokio::{
     task::JoinHandle,
 };
 use uuid::Uuid;
+
+// Native host connection reuses this endpoint without changing ACP lifecycle.
+// Kết nối host native tái sử dụng endpoint này, không đổi lifecycle ACP.
+pub(crate) mod native;
+pub(crate) use native::NativeConnection;
 
 const FRAME_LIMIT: usize = 64 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -87,6 +92,18 @@ impl BoundMcpSession {
         project_id: u64,
         lifetime: Duration,
         staged: bool,
+    ) -> io::Result<Self> {
+        Self::create_profile_operations(pool, project_id, lifetime, staged, None).await
+    }
+
+    /// Keep native receipts optional so existing ACP admission and wire behavior stay unchanged.
+    /// Giữ receipt native tùy chọn để admission và wire ACP hiện có không thay đổi.
+    async fn create_profile_operations(
+        pool: MySqlPool,
+        project_id: u64,
+        lifetime: Duration,
+        staged: bool,
+        operations: Option<Arc<super::native_operation::Operations>>,
     ) -> io::Result<Self> {
         if lifetime.is_zero() || lifetime > Duration::from_secs(600) {
             return Err(io::Error::other("MCP session lifetime invalid"));
@@ -155,19 +172,45 @@ impl BoundMcpSession {
                         let _edit_guard = match &task_edits {
                             Some(context) => {
                                 let guard = context.gate.lock().await;
-                                context.check()?;
+                                if operations.is_none() {
+                                    context.check()?;
+                                }
                                 Some(guard)
                             }
                             None => None,
                         };
-                        let reply = tokio::time::timeout(
-                            REQUEST_TIMEOUT,
-                            server::agent_reader_request(&pool, &registry, &mut session, &request),
-                        )
+                        let reply = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                            if let Some(operations) = &operations {
+                                let op = request["id"]
+                                    .as_u64()
+                                    .and_then(|id| operations.get(id))
+                                    .ok_or_else(|| {
+                                    io::Error::other("native_invocation_unregistered")
+                                })?;
+                                let dispatch = async {
+                                    op.execute(async {
+                                        if task_edits.as_ref().is_some_and(|context|context.check().is_err()) {
+                                            return Some(json!({"jsonrpc":"2.0","id":request["id"],
+                                                "error":{"code":-32000,"message":"workspace_unavailable"}}));
+                                        }
+                                        server::agent_reader_request(&pool,&registry,&mut session,&request).await
+                                    }).await.flatten()
+                                };
+                                Ok::<_, io::Error>(op.clone().scope(dispatch).await)
+                            } else {
+                                Ok(server::agent_reader_request(
+                                    &pool,
+                                    &registry,
+                                    &mut session,
+                                    &request,
+                                )
+                                .await)
+                            }
+                        })
                         .await
                         .map_err(|_| {
                             io::Error::new(io::ErrorKind::TimedOut, "MCP handler timeout")
-                        })?;
+                        })??;
                         if let Some(response) = reply {
                             let bytes = response_bytes(&response)?;
                             reader.get_mut().write_all(&bytes).await?;
@@ -189,9 +232,12 @@ impl BoundMcpSession {
                 _ = tokio::time::sleep(lifetime) => Ok(()),
             };
             if let Some(edits) = &task_edits {
-                edits.shutdown().await;
+                let cleanup = edits.shutdown().await;
+                result?;
+                cleanup
+            } else {
+                result
             }
-            result
         });
         Ok(Self {
             address,
@@ -284,7 +330,7 @@ impl BoundMcpSession {
             }
         }
         if let Some(edits) = &self.edits {
-            edits.shutdown().await;
+            edits.shutdown().await?;
         }
         Ok(())
     }

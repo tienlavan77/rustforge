@@ -1,0 +1,223 @@
+{
+  "revision": "N6-R7",
+  "date": "2026-12-13",
+  "head": "303bdf1ff7fd5f18fccfe567e387b5e234fa5641",
+  "scope": "modified/untracked source/test/Cargo relative to HEAD; includes preexisting work",
+  "production_artifact": {
+    "path": "target/debug/forgerust",
+    "sha256": "3b817825ca20c6a42f5a2f7ce1401b674b30014fb45021a4ead05a86664ecc48"
+  },
+  "redacted_config": {
+    "kind": "policy inventory, not live configuration",
+    "runtime_config": "NOT LOADED",
+    "credential": "NOT READ",
+    "endpoint_model": "NOT READ",
+    "protocol": "Anthropic Messages POST /v1/messages",
+    "api_version": "2023-06-01",
+    "live_binding": "NOT CREATED",
+    "live": false,
+    "test_factory_in_production": false
+  },
+  "files": [
+    {
+      "path": "src/cli/commands/agent_contract.rs",
+      "sha256": "sha256:8c4bac9791f21f2a65279649ce1a7110a56a4b5367adbc1233708134132b3834"
+    },
+    {
+      "path": "src/cli/commands/agent_native.rs",
+      "sha256": "sha256:bb8b3b7e8382fd533a53fe41d4dafad81e98ab010a01ff267201eaba11bd1d7e"
+    },
+    {
+      "path": "src/modules/agent/anthropic.rs",
+      "sha256": "sha256:53f92abeaf63ac37b27206804982dc111169ab03f7962b97e279f76a39c70cd2"
+    },
+    {
+      "path": "src/modules/agent/anthropic/decoder.rs",
+      "sha256": "sha256:dfc111b1383c5edd139faf34a701c4e7ad4682a1aae2e989bc71d994b0848ae4"
+    },
+    {
+      "path": "src/modules/agent/anthropic/payload.rs",
+      "sha256": "sha256:0fafa9a70ae52fe541f1f19f40675979ae5b284e3520aee8ac304b715a8cc756"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests.rs",
+      "sha256": "sha256:aec52fe4db2e9a054dc3c3157da67599de581b32cfec6dfee65e2952826af55f"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n4.rs",
+      "sha256": "sha256:7f9f12c9777c2ac4b0c1482a39e7fa0ab4c774483ea83a6c45654e1fb8c3be43"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n4/r2.rs",
+      "sha256": "sha256:e29c09d9b755de8a8ac71e3a4199c90c3a4822e36c13ab4ef5796cd79d5dc596"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n5.rs",
+      "sha256": "sha256:b99814ec101d983cabdab45d4859bf5186ca6ed494108ab34fa699b7514042bd"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/n6r4.rs",
+      "sha256": "sha256:466b828e42f89bb3f3e24eee3c4f5e3a1149b63a480d5adba3e3ddc4cd3818db"
+    },
+    {
+      "path": "src/modules/agent/anthropic/tests/native.rs",
+      "sha256": "sha256:b162128e24e9623e08bc0b5fc90c41f3b589897240e1fe63f011d3d6238d9095"
+    },
+    {
+      "path": "src/modules/agent/bridge.rs",
+      "sha256": "sha256:7c2b9138e16cbfc36ce744d15c632858fc7bb161b84ae57f808001a96e0d5f5a"
+    },
+    {
+      "path": "src/modules/agent/bridge/tests.rs",
+      "sha256": "sha256:a99a082a7f2223097788279a66400f5e53d21a01bea9c33844272adb2bababe7"
+    },
+    {
+      "path": "src/modules/agent/contract.rs",
+      "sha256": "sha256:fbfb4b2d5521867a3ccc0a20c99763fd6306224afa8507467137bb2d2711324f"
+    },
+    {
+      "path": "src/modules/agent/mod.rs",
+      "sha256": "sha256:44605017a70f2c31f6f766612380c1abbd1ce7b76edd855b06f4370fa693ca0a"
+    },
+    {
+      "path": "src/modules/agent/observer.rs",
+      "sha256": "sha256:c8b266f2bf66c4dab52b7096e1b15eb34c8140956a712a5d51ee6b3e2ec84f41"
+    },
+    {
+      "path": "src/modules/agent/orchestrator.rs",
+      "sha256": "sha256:11f06ce0baec608902c024bb98e8b1ccbd2f6d6a837fe71e40fbf9b0e05b583c"
+    },
+    {
+      "path": "src/modules/agent/orchestrator/tests.rs",
+      "sha256": "sha256:44372d43b9c13f25150d6ebce38c57d728bb9fec662aaa9ea6032ce903e31324"
+    },
+    {
+      "path": "src/modules/agent/tests.rs",
+      "sha256": "sha256:e7b77c1e4cbcc50fc7c6b53617b2ccec6db0c9ea43bbafa88bba434c699a0376"
+    },
+    {
+      "path": "src/modules/mcp/agent_session/native.rs",
+      "sha256": "sha256:2fcc87475c3d5a7871038dd8b25e75173a01db57cd593b1a0d5398ee038c51fd"
+    },
+    {
+      "path": "src/modules/mcp/agent_session/native/tests.rs",
+      "sha256": "sha256:37df16b8db250964f3c0c1616287bb6418ba8a803dbe47bf55216d164d311752"
+    },
+    {
+      "path": "src/modules/mcp/native_operation.rs",
+      "sha256": "sha256:f0c592d3adbd509b052710d7ba1536b112bfc418939ab9c4dd968327ab47399c"
+    },
+    {
+      "path": "tests/agent_claude_contract.rs",
+      "sha256": "sha256:56f20230016bd0a538534adc22fcec866c7a900b363bef3f3e5a0b8e204415e0"
+    },
+    {
+      "path": "tests/agent_native_cli.rs",
+      "sha256": "sha256:080d5cdb9120fc0d7046ed6a3c7276a80c25e7d4d0df08041734b3c227d19dcc"
+    },
+    {
+      "path": "tests/fixtures/native-agent-config.env",
+      "sha256": "sha256:9c52dff688a511b4e5add41709e6e4a08ff0daea8bf47f6be0e5f90117435037"
+    },
+    {
+      "path": "tests/native_acceptance_harness.rs",
+      "sha256": "sha256:518508293e16249b781579ce8d385291b243bf3aae17eb276e6cb57bcc1f48fe"
+    },
+    {
+      "path": "tests/native_cli_offline.rs",
+      "sha256": "sha256:28b0554166707b14fa2558919b4bc3745037d9c8725cf9f1c00df657d40a54f6"
+    },
+    {
+      "path": "tests/support/agent_pty.py",
+      "sha256": "sha256:b2282218d8fb2956de468d35b1085c4392a31529496fc60bc988daac88d8c309"
+    },
+    {
+      "path": "tests/support/native_collector.rs",
+      "sha256": "sha256:552f1e524314370099667eee78ee2f7cefc8ccd2b518f07787778f6301b985f6"
+    },
+    {
+      "path": "tests/support/native_semantic.rs",
+      "sha256": "sha256:05e35a54d8f9262058c61fb9b6aeb6d20f3aff37603ad12a5300c8681abcf404"
+    },
+    {
+      "path": "tests/tree_sitter_symbol_identity.rs",
+      "sha256": "sha256:6b43ad725c8b6d2e2c710758c7ffb580b16c86d902d917b86dcff6e01121206b"
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "sha256:f52412d4de2ff430b7f27a2cc3ff4df53e8e5b339f50d27f8ca2de8c0d0fd354"
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "sha256:80d5173d0b79e5ba5ed67ce3526ec2c108c3dd3a47f372032ec9d4e226f946cd"
+    },
+    {
+      "path": "src/cli/command.rs",
+      "sha256": "sha256:96e99d74e879f29e7fa57eb320050407d7d5d49b11c842b0feb7c32b92a13686"
+    },
+    {
+      "path": "src/cli/commands/agent.rs",
+      "sha256": "sha256:feedf842328b47f41c2b29ae4cf1b6e8d6da0aab828164d373c2bedecbcb5b26"
+    },
+    {
+      "path": "src/cli/commands/agent_runner.rs",
+      "sha256": "sha256:4423fbd2c29623d9c85049ceca7708f3d9e78d32ae4e3b50fae9182cf3016b9c"
+    },
+    {
+      "path": "src/cli/commands/mod.rs",
+      "sha256": "sha256:3d6e464a6eb920bc89fc79fa07c21a19a568cadf0d567739c467f494a3ed7bdd"
+    },
+    {
+      "path": "src/modules/code_index/parsers/css.rs",
+      "sha256": "sha256:2e3132367dccc5cfb83d04de44d2bcd7b00b9692fe0dc0ad047e7c2813a93f9c"
+    },
+    {
+      "path": "src/modules/code_index/parsers/tree_sitter.rs",
+      "sha256": "sha256:02e9c9051acfa400b59a63fa4d46d63be93dbceb59baa741a620a4ec851466c7"
+    },
+    {
+      "path": "src/modules/files/service.rs",
+      "sha256": "sha256:e07eee6698fecbd2cb67b9a92fa59d909ffbdee2011f253fea54e69028ecd7e4"
+    },
+    {
+      "path": "src/modules/mcp/agent_edits.rs",
+      "sha256": "sha256:a8b1f079df4a790993e4e091f3f3b4329d04c865c59985915b07dca7f85fa7ec"
+    },
+    {
+      "path": "src/modules/mcp/agent_session.rs",
+      "sha256": "sha256:62075902aef5ce54087f93534d582348a702856dae48f0aad411464aedf5dff0"
+    },
+    {
+      "path": "src/modules/mcp/mod.rs",
+      "sha256": "sha256:70ceeb20afde834d640eddebd3cbe60112d7aac3bcf34f2fdf351a86ac306eef"
+    },
+    {
+      "path": "src/modules/mcp/server.rs",
+      "sha256": "sha256:8e702ecd7db266260d9f26fae82d60ebbb3644779675a7aa85dd4f8c7098c1f9"
+    },
+    {
+      "path": "src/modules/mod.rs",
+      "sha256": "sha256:652a50cb369820bf8a074a905197e2dd41ded445e779d3cf500fc38e64a2b992"
+    },
+    {
+      "path": "src/modules/tools/edit_overlay.rs",
+      "sha256": "sha256:c4744f5b108e49fdd657faa6b9ab97d87cfa96e91aebc4f948a086408b30932e"
+    },
+    {
+      "path": "src/modules/tools/file_read.rs",
+      "sha256": "sha256:f353eea0743d3f7f7466b40be9628bcbc1a7add2c0de5ec001061ed5e26b1362"
+    },
+    {
+      "path": "tests/agent_acp.rs",
+      "sha256": "sha256:4cbabb4714df19a0c7787b77bfdaf6f15490ee4f7f9e4e6a0e71546b834e9900"
+    },
+    {
+      "path": "tests/agent_runner_live.rs",
+      "sha256": "sha256:f6b3433e4447c7b0500bb1bc3d83b76c8fdbde45588f0d357aa68e15c3cecf86"
+    },
+    {
+      "path": "tests/skills_api.rs",
+      "sha256": "sha256:b51571b29f7586152e9f683d82baf880bf36c9e2f2044b661b3572f5cad174ff"
+    }
+  ]
+}

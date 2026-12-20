@@ -122,7 +122,7 @@ pub async fn read(
         .checked_snapshot(project_id, workspace_id)
         .map_err(|_| FileReadError("workspace_context_mismatch"))?;
     let numbered = request.include_line_numbers;
-    match snapshot.entries.get(&path) {
+    let response = match snapshot.entries.get(&path) {
         Some(StagedEntry::Deleted { .. }) => Err(FileReadError("file_not_found")),
         Some(StagedEntry::Modified { content, .. } | StagedEntry::Created { content, .. }) => {
             excerpt(
@@ -143,7 +143,14 @@ pub async fn read(
                 })
                 .await?
         }
-    }
+    }?;
+    crate::modules::mcp::native_operation::read_snapshot(
+        response.source == "staged",
+        response.start_line,
+        response.end_line,
+        response.sha256.clone(),
+    );
+    Ok(response)
 }
 
 /// Collect the requested range and stream the checksum and line count in fixed-size chunks.
@@ -258,6 +265,44 @@ fn excerpt(
 mod tests {
     use super::*;
     use crate::modules::files::checksum;
+    /// Freeze one-based inclusive ranges, final-newline counting and whole-file pagination semantics.
+    /// Khóa range one-based inclusive, đếm newline cuối và semantics phân trang toàn file.
+    #[test]
+    fn native_r8_canonical_file_range() {
+        for bytes in [
+            b"first\nORIGINAL\n".as_slice(),
+            b"first\nORIGINAL".as_slice(),
+            b"first\r\nORIGINAL\r\n".as_slice(),
+        ] {
+            let r = excerpt("sample.md", &mut &bytes[..], "disk", 2, 2, 65536, false).unwrap();
+            assert_eq!((r.start_line, r.end_line, r.total_lines), (2, 2, 2));
+            assert!(!r.truncated);
+            assert!(r.next_line.is_none());
+            assert_eq!(r.sha256, checksum::calculate(bytes));
+        }
+        let r = excerpt(
+            "sample.md",
+            &mut b"first\nORIGINAL\nthird\n".as_slice(),
+            "disk",
+            2,
+            2,
+            65536,
+            false,
+        )
+        .unwrap();
+        assert_eq!((r.start_line, r.end_line), (2, 2));
+        assert!(
+            r.truncated,
+            "truncated describes remaining file pages, even with a complete requested range"
+        );
+        assert_eq!(r.next_line, Some(3));
+        let empty = excerpt("sample.md", &mut b"".as_slice(), "disk", 1, 1, 65536, false).unwrap();
+        assert_eq!(
+            (empty.start_line, empty.end_line, empty.total_lines),
+            (0, 0, 0)
+        );
+    }
+
     /// Cover LF/CRLF, empty, Unicode, exact limits and partial-line continuation.
     /// Kiểm tra LF/CRLF, rỗng, Unicode, giới hạn chính xác và continuation giữa dòng.
     #[test]

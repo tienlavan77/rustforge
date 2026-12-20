@@ -86,8 +86,8 @@ fn collect_css_imports(
     edges
 }
 
-/// Recursively collect CSS rule selectors as symbols.
-/// Đệ quy thu thập selector CSS thành symbol.
+/// Preserve each CSS rule occurrence, including repeated selectors in cascade and nested at-rules.
+/// Giữ từng rule CSS, gồm selector lặp trong cascade và at-rule lồng nhau.
 fn collect_rules(node: Node<'_>, path: &str, source: &[u8], symbols: &mut Vec<SymbolIndex>) {
     if node.kind() == "rule_set" {
         if let Some(selector) = node
@@ -99,10 +99,16 @@ fn collect_rules(node: Node<'_>, path: &str, source: &[u8], symbols: &mut Vec<Sy
                 .unwrap_or("<selector>")
                 .trim()
                 .to_string();
+            let base = format!("{path}::{name}");
+            let symbol_key = if symbols.iter().any(|s| s.symbol_key == base) {
+                format!("{base}@{}", node.start_byte())
+            } else {
+                base
+            };
             symbols.push(SymbolIndex {
                 project_id: 0,
                 file_id: 0,
-                symbol_key: format!("{path}::{name}"),
+                symbol_key,
                 name: name.clone(),
                 kind: "css_rule".into(),
                 start_line: Some(node.start_position().row as u32 + 1),

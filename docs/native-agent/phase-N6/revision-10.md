@@ -1,0 +1,35 @@
+# Phase N6 — Revision 10: Triển khai kênh evidence host production
+
+## Trạng thái đầu vào
+
+[Báo cáo R9](revision-9-rp.md) xác nhận negative preflight trên binary production: 13 cấu hình sai bị từ chối, không kết nối provider hoặc DB. Positive binding chưa được chứng minh. CLI hiện gọi `agent_native::execute`, không gọi `verify_native`; B chưa đăng ký observation ngoài hook `cfg(test)`. A/B host evidence `BLOCKED`, live A/B/C `NOT RUN`, N6 `PARTIAL`. Giữ R8 làm evidence offline lịch sử, không tính lại thành kết quả R10.
+
+## 1. Triển khai host entrypoint, không thêm quyền
+
+- Load ForgeRust Coder skill. Truy vết CLI dispatch, preflight/binding, `verify_native`/`ReadContract`, `NativeBridge`, `HostEditControl::observe_entry`, owner close và collector qua `code_search(include_related: true)` → `code_read` với SHA; lặp lại sau sửa. Ghi rõ fallback và lý do nếu index stale hoặc symbol không indexed.
+- Dùng một kênh IPC local riêng do supervisor tạo khi spawn binary production, ưu tiên pipe riêng được kế thừa thay vì dùng stdout hoặc mở listener. Đặc tả cách khởi tạo và từ chối caller không hợp lệ: chỉ có FD, nonce, flag ẩn hay biến môi trường không đủ để xác thực operator hoặc cấp authority. Việc kích hoạt phải nằm trong đường host được ủy quyền hiện có; nếu chưa có cách thiết lập trust an toàn cho kiến trúc triển khai, ghi `BLOCKED: host authorization boundary`, không dùng test hook làm đường thay thế.
+- Định nghĩa trước schema/version, mode `preflight` hoặc một ca xác định, tương quan run/session, thứ tự frame và giới hạn byte/frame/deadline. Kiểm tra envelope trước khi mở pool hoặc gọi provider. Sau đó đối chiếu contract với binding do host resolver cấp và profile hợp lệ. Không để envelope tự cấp actor/project/profile, đường dẫn tùy ý, endpoint, quyền mutation hoặc approval. Từ chối sai version/scope, duplicate, frame dư/thiếu, EOF sớm, overflow và timeout. Không khởi chạy provider nếu mode và quyền live chưa được xác nhận từ host.
+- Dùng chung production preflight, binding, dispatcher, FileService và owner cleanup. `agent run` thông thường, catalog và ACP giữ nguyên. Không route debug, endpoint override, env chứa contract, MCP tool evidence hoặc bước bypass project/session. Không ghi transcript, prompt/source, tool payload/result thô, raw config hoặc credential vào evidence, diagnostics hay manifest.
+
+## 2. Nối nơi tạo bằng chứng và nơi thu
+
+**A — verifier:** Supervisor pin `ReadContract` từ fixture synthetic độc lập với model; binding resolved phải khớp. Giữ symbol/path/SHA, file hai dòng và range `[2,2]` one-based inclusive tại EOF, `truncated=false` theo pagination toàn file, current/stale và correlation của R8. Host caller đi vào `verify_native` hoặc entrypoint chung thực sự kích hoạt cùng verifier. Chỉ phát verdict/mã lỗi hữu hạn từ proof thật; collector yêu cầu cả verdict `Pass`, `end_turn`, session/pool cleanup và child exit thành công. Không suy verdict từ stdout hash, text match ngoài verifier hay exit 0; đây là kiểm tra statement đã pin, không phải chấm ngữ nghĩa tự do.
+
+**B — receipt:** Sau `edit_file` và `file_read` trả staged result đã correlate, host xác nhận entry hiện hữu, đăng ký observation một lần cho đúng entry/project/workspace/session bằng API production, rồi bỏ handle có quyền. Không giữ lease/`EditContext`/storage handle sang giai đoạn close. Sau khi await owner discard và cleanup, đọc chính receipt đã đăng ký; chỉ `Absent` có terminal evidence mới đạt. `StillPresent`, `SessionGone`, `PermissionDenied`, storage error, receipt sai scope hoặc thiếu receipt đều không đạt. So disk snapshot trước/sau qua FileService, giữ expected bytes/checksum trong host memory; catalog không có `edit_commit`, không commit hoặc publish. Không đưa hook `cfg(test)` vào release.
+
+Collector tách frame A/B khỏi stdout/stderr và validate version, run/session, ca, thứ tự lifecycle và cardinality; không tin frame do model in ra. Preflight chỉ có kết quả preflight, không phát `Pass` A hoặc `Absent` B như thể đã chạy. Giữ C-SSE tách C-RPC: chỉ signal child sở hữu sau delta thật; revoke trước drain nếu có RPC, receipt đúng invocation sau termination hoặc proven prevention, thiếu bằng chứng giữ `Unconfirmed`. Không đổi semantics cancellation và không coi hủy là rollback.
+
+## 3. Positive preflight và validation hẹp
+
+1. Provision schema/project/actor active/Admin disposable, root dưới `.forgerust/tmp`. Seed qua FileService, index qua parser/repository production, A/C read-only và B staged. Không dùng project 10, dữ liệu thật, DB user/schema ứng dụng, hoặc direct SQL seed symbol/graph. Await cleanup đúng tài nguyên sở hữu kể cả khi fail.
+2. Spawn artifact production, xác minh handshake, binding đã resolve, catalog đúng profile, khả năng chuẩn bị verifier/observation và cleanup session/pool. Kết thúc trước khi transport kết nối; xác nhận không có provider connection. DB kết nối fixture là dự kiến ở positive preflight. Preflight không chứng minh đã stage, đã discard một entry thật, hoặc có semantic verdict.
+3. Thêm test hẹp cho protocol/collector: version/scope sai, frame giả từ stdout, thiếu/duplicate verdict hoặc receipt, timeout/overflow và reap child sở hữu. Kiểm tra các lỗi đầu vào bị từ chối trước side effect tương ứng. Giữ negative matrix R9; chạy lại khi host/preflight chung bị sửa. Nếu đổi wiring A/B, chạy targeted verifier/receipt lifecycle regression với transport offline hiện có; báo riêng artifact test. Chỉ chạy C-RPC regression nếu đụng cancellation boundary.
+4. Với thay đổi Rust: `cargo check --bin forgerust`, build binary cần pin, format/check và `git diff --check`. Không full suite, Remote CI, DB-lock matrix, cài CLI, Git commit/push hoặc live mặc định. Báo count pass/fail/ignored tách khỏi scenario `harness=false`.
+
+## 4. Điều kiện bàn giao live
+
+R10 hoàn tất phần host khi binary production nhận contract được ủy quyền và đi qua positive binding/preflight có cleanup, wiring A/B được kiểm chứng bằng regression đúng phạm vi và collector fail-closed. Nếu chưa thu verdict/receipt thật trên binary production, ghi rõ `NOT VERIFIED` hoặc `BLOCKED` theo nguyên nhân; không nâng kết quả từ preflight hay `cfg(test)` thành live evidence.
+
+Chỉ chuẩn bị hồ sơ duyệt sau khi host path sẵn sàng: exact binary SHA-256 đo trên artifact chạy, source manifest gồm dirty/untracked inputs, config inventory redacted, HTTPS gateway/model, `POST /v1/messages`, `anthropic-version: 2023-06-01`, synthetic prompt/source/tools và payload continuations, timeout request/lượt/cleanup, max tokens, request cap tính cả continuations và budget tiền cụ thể. Mức R9 đề xuất là 4096 tokens/request, 8 request/ca và 24 request tổng, 30 giây/ca và 10 giây cleanup; đây không phải approval. Không gọi provider khi chưa được operator duyệt; tối đa một lượt mỗi ca, không retry. Nếu gateway chỉ có `/v1/responses`, dừng `BLOCKED: protocol mismatch` và tách workstream, không đổi ACP hoặc fallback.
+
+Báo riêng production preflight, A/B offline, A/B/C live và Remote CI. **N6 vẫn `PARTIAL` cho đến khi đủ bằng chứng live A/B/C trên artifact production.**

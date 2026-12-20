@@ -14,6 +14,27 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Open persistent chat or manage session metadata.
+    /// Mở chat bền vững hoặc quản lý metadata session.
+    Chat {
+        #[arg(long, global = true)]
+        project_id: Option<u64>,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[command(subcommand)]
+        command: Option<ChatCommand>,
+    },
+    /// Log in interactively and emit exports for the calling shell.
+    /// Đăng nhập tương tác và xuất biến cho shell gọi lệnh.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// Enter the authenticated inherited native IPC endpoint; no caller-selected arguments.
+    /// Vào endpoint IPC native kế thừa đã xác thực; không có argument caller tự chọn.
+    #[command(hide = true)]
+    NativeHostChild,
+
     /// Proxy only the parent-issued ACP MCP session over stdio.
     /// Chỉ proxy session MCP ACP do parent cấp qua stdio.
     #[command(hide = true)]
@@ -91,20 +112,172 @@ pub enum CliCommand {
     Version,
 }
 
-/// Direct ACP agent operations; adapter executable is selected by backend policy.
-/// Các thao tác ACP direct; executable adapter được chọn theo policy backend.
+/// Persistent session management commands.
+/// Lệnh quản lý session bền vững.
+#[derive(Debug, Subcommand)]
+pub enum ChatCommand {
+    /// Manage project-scoped conversation sessions.
+    /// Quản lý session hội thoại theo project.
+    Session {
+        #[command(subcommand)]
+        command: ChatSessionCommand,
+    },
+}
+
+/// Explicit create/list/open/close/reopen lifecycle.
+/// Lifecycle create/list/open/close/reopen tường minh.
+#[derive(Debug, Subcommand)]
+pub enum ChatSessionCommand {
+    Create {
+        #[arg(long)]
+        profile_id: u64,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    List {
+        #[arg(long, default_value_t = 1)]
+        page: u64,
+    },
+    Open {
+        #[arg(long)]
+        session_id: String,
+    },
+    Close {
+        #[arg(long)]
+        session_id: String,
+    },
+    Reopen {
+        #[arg(long)]
+        session_id: String,
+    },
+}
+
+/// Interactive authentication without persisting passwords or tokens.
+/// Xác thực tương tác không lưu mật khẩu hoặc token.
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Use eval "$(forgerust auth login --shell bash)" to load JWTs into this terminal.
+    /// Dùng eval "$(forgerust auth login --shell bash)" để nạp JWT vào terminal này.
+    Login {
+        #[arg(long, value_parser = ["bash"])]
+        shell: String,
+        #[arg(long)]
+        username: Option<String>,
+    },
+}
+
+/// Explicit native or ACP agent operations without backend fallback.
+/// Thao tác agent native hoặc ACP tường minh, không fallback backend.
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Start one session, stream text, then clean up the adapter process.
-    /// Mở một session, stream text rồi dọn process adapter.
+    /// Invoke a database-backed profile through the Admin HTTP route.
+    /// Gọi profile trong database qua route HTTP dành cho Admin.
+    Invoke {
+        #[arg(long = "profile-id")]
+        profile_id: u64,
+        #[arg(long = "project-id")]
+        project_id: u64,
+        #[arg(long)]
+        message: String,
+        #[arg(long, default_value = "FORGERUST_ADMIN_TOKEN")]
+        token_env: String,
+    },
+    /// Manage persistent agent profiles from a trusted operator shell.
+    /// Quản lý profile agent bền vững từ shell operator tin cậy.
+    Profile {
+        #[command(subcommand)]
+        command: AgentProfileCommand,
+    },
+    /// Preflight isolated native acceptance; live requires separate interactive exact-manifest approval.
+    /// Preflight nghiệm thu native cô lập; live cần approval tương tác riêng đúng manifest.
+    NativeAcceptance {
+        #[arg(long)]
+        binary_sha256: String,
+        #[arg(long)]
+        source_manifest_sha256: String,
+        /// Absolute source inventory path, rehashed before every child spawn.
+        /// Path inventory source tuyệt đối, hash lại trước từng lần spawn child.
+        #[arg(long)]
+        source_manifest: std::path::PathBuf,
+        #[arg(long)]
+        provider_config: std::path::PathBuf,
+        #[arg(long)]
+        max_cost_microusd: u64,
+        #[arg(long)]
+        provider_budget_reference: String,
+        #[arg(long, default_value_t = false)]
+        live: bool,
+    },
+    /// Stream one bounded turn and close its native session or ACP adapter.
+    /// Stream một turn bounded rồi đóng session native hoặc adapter ACP.
     Run {
-        #[arg(long, value_parser = ["codex", "claude"])]
+        #[arg(long, value_parser = ["codex", "claude", "native-anthropic"])]
         backend: String,
         #[arg(long)]
         prompt: String,
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
+}
+
+/// CRUD commands for server-owned agent profiles.
+/// Các lệnh CRUD cho profile agent thuộc server.
+#[derive(Debug, Subcommand)]
+pub enum AgentProfileCommand {
+    /// Create one disabled-by-default agent profile.
+    /// Tạo một profile agent mặc định bị vô hiệu hóa.
+    Create {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_parser = ["anthropic", "openai"])]
+        provider: Option<String>,
+        #[arg(long)]
+        gateway: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long = "secret-ref", alias = "api-key")]
+        secret_ref: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long, default_value_t = false)]
+        enabled: bool,
+    },
+    /// List redacted agent profiles.
+    /// Liệt kê profile agent đã lọc secret.
+    List {
+        #[arg(long, default_value_t = 1)]
+        page: u64,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Show one redacted agent profile.
+    /// Hiển thị một profile agent đã lọc secret.
+    Get { id: u64 },
+    /// Update one profile using its current optimistic version.
+    /// Cập nhật profile bằng version lạc quan hiện tại.
+    Update {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_parser = ["anthropic", "openai"])]
+        provider: Option<String>,
+        #[arg(long)]
+        gateway: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long = "secret-ref", alias = "api-key")]
+        secret_ref: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        enabled: bool,
+    },
+    /// Delete one profile by ID.
+    /// Xóa một profile theo ID.
+    Delete { id: u64 },
 }
 
 /// Persistent MCP administration commands shared with the HTTP control plane.
@@ -547,6 +720,20 @@ pub enum ProjectCommand {
         related_limit: u32,
         #[arg(long)]
         include_non_resolved: bool,
+    },
+    /// Read one indexed symbol through the project-scoped FileService path.
+    /// Đọc một symbol đã index qua đường FileService theo project.
+    Read {
+        #[arg(long = "project-id")]
+        project_id: Option<u64>,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 

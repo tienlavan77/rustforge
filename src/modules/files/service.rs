@@ -20,6 +20,98 @@ use super::{
     path_policy,
 };
 
+/// Normalize bare assignment padding without changing quoted or multiline values.
+/// Chuẩn hóa khoảng trắng cuối assignment không quote, giữ nguyên giá trị quote/multiline.
+fn parse_control_plane_env(bytes: &[u8]) -> io::Result<std::collections::HashMap<String, String>> {
+    let content = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "ForgeRust config must be UTF-8")
+    })?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // Preserve all valid dotenv syntax, including meaningful whitespace in multiline strings.
+    // Giữ nguyên dotenv hợp lệ, kể cả khoảng trắng có ý nghĩa trong chuỗi nhiều dòng.
+    let original: Result<std::collections::HashMap<_, _>, _> =
+        dotenvy::from_read_iter(content.as_bytes()).collect();
+    if original.is_ok() {
+        let mut values = std::collections::HashMap::new();
+        for entry in dotenvy::from_read_iter(content.as_bytes()) {
+            let (key, value) = entry.map_err(|_| io::Error::other("dotenv parse changed"))?;
+            values.entry(key).or_insert(value);
+        }
+        return Ok(values);
+    }
+    let mut normalized = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        // Only standalone, unquoted assignments are eligible; never rewrite secret contents.
+        // Chỉ áp dụng assignment độc lập không quote; không sửa nội dung secret.
+        let bare = line.split_once('=').is_some_and(|(key, value)| {
+            let key = key.trim().strip_prefix("export ").unwrap_or(key.trim());
+            !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !value.contains(['\'', '"', '\\'])
+        });
+        if bare {
+            normalized.push_str(line.trim_end_matches([' ', '\t', '\r', '\n']));
+            if line.ends_with('\n') {
+                normalized.push('\n');
+            }
+        } else {
+            normalized.push_str(line);
+        }
+    }
+    let mut values = std::collections::HashMap::new();
+    for entry in dotenvy::from_read_iter(normalized.as_bytes()) {
+        let (key, value) = entry.map_err(|error| {
+            let detail = match error {
+                dotenvy::Error::LineParse(line, column) => {
+                    let position = normalized.lines().position(|candidate| candidate == line.trim_end_matches('\n'))
+                        .map(|index| index + 1);
+                    match position {
+                        Some(line) => format!(" at line {line}, column {column}"),
+                        None => format!(" at column {column}"),
+                    }
+                }
+                _ => String::new(),
+            };
+            io::Error::new(io::ErrorKind::InvalidData,
+                format!("Invalid ForgeRust dotenv syntax{detail} (value redacted); use KEY=value or KEY=\"quoted value\""))
+        })?;
+        values.entry(key).or_insert(value);
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod control_plane_dotenv_tests {
+    use super::*;
+
+    /// Keep padded bare values, quoted whitespace, CRLF, BOM and first-key precedence stable.
+    /// Giữ giá trị không quote có padding, khoảng trắng quote, CRLF, BOM và ưu tiên key đầu.
+    #[test]
+    fn control_plane_dotenv_normalization() {
+        let values = parse_control_plane_env(
+            b"\xef\xbb\xbfTOKEN=abc.def.signature \t\r\nQUOTED=\"  keep  \"\r\nTOKEN=second\r\n",
+        )
+        .unwrap();
+        assert_eq!(values["TOKEN"], "abc.def.signature");
+        assert_eq!(values["QUOTED"], "  keep  ");
+        let values = parse_control_plane_env(b"TEXT=\"first\nKEY=value  \nlast\"\n").unwrap();
+        assert_eq!(values["TEXT"], "first\nKEY=value  \nlast");
+    }
+
+    /// Report location without returning any part of an invalid secret value.
+    /// Báo vị trí nhưng không trả bất kỳ phần nào của giá trị secret lỗi.
+    #[test]
+    fn control_plane_dotenv_redacts_errors() {
+        let error = parse_control_plane_env(b"GOOD=ok\nTOKEN=secret value\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("column"));
+        assert!(!error.contains("secret"));
+        assert!(!error.contains("TOKEN="));
+        assert!(parse_control_plane_env(&[0xff]).is_err());
+    }
+}
+
 /// Shared service that confines all file operations to a project's root path.
 /// Service dùng chung giới hạn mọi thao tác file trong root của project.
 #[derive(Clone)]
@@ -43,17 +135,7 @@ impl FileService {
                 "ForgeRust config exceeds 64 KiB",
             ));
         }
-        let mut values = std::collections::HashMap::new();
-        for entry in dotenvy::from_read_iter(bytes.as_slice()) {
-            let (key, value) = entry.map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid ForgeRust dotenv syntax (value redacted)",
-                )
-            })?;
-            values.entry(key).or_insert(value);
-        }
-        Ok(values)
+        parse_control_plane_env(&bytes)
     }
 
     /// Create a FileService backed by the project database pool.
@@ -686,14 +768,36 @@ impl FileService {
         self.atomic_write(&directory.join(name), content.as_bytes())
     }
 
-    /// Resolve a project root from the database.
-    /// Lấy root project từ database.
+    /// Resolve and canonicalize the server-bound root for execution tools.
+    /// Phân giải và canonicalize root do server bind cho execution tool.
+    pub(crate) async fn execution_root(
+        &self,
+        project_id: u64,
+    ) -> Result<PathBuf, FileServiceError> {
+        let root = self.root(project_id).await?;
+        Ok(fs::canonicalize(root)?)
+    }
+
+    /// Resolve project scope and honor native stop checkpoints around the awaited lookup.
+    /// Resolve scope project và tuân checkpoint stop native quanh lookup đang await.
     pub(super) async fn root(&self, project_id: u64) -> Result<PathBuf, FileServiceError> {
-        let root: Option<String> =
+        crate::modules::mcp::native_operation::checkpoint()
+            .map_err(|_| FileServiceError::WorkspaceBusy)?;
+        let root: Option<String> = if crate::modules::mcp::native_operation::statement_limit_ms()
+            .is_some()
+        {
+            // The limit is a host constant; project_id remains a bound parameter.
+            // Limit là hằng host; project_id vẫn là parameter bind.
+            sqlx::query_scalar("SET STATEMENT max_statement_time=1.5 FOR SELECT root_path FROM projects WHERE id = ? LIMIT 1")
+                .bind(project_id).fetch_optional(&self.pool).await?
+        } else {
             sqlx::query_scalar("SELECT root_path FROM projects WHERE id = ? LIMIT 1")
                 .bind(project_id)
                 .fetch_optional(&self.pool)
-                .await?;
+                .await?
+        };
+        crate::modules::mcp::native_operation::checkpoint()
+            .map_err(|_| FileServiceError::WorkspaceBusy)?;
         root.map(PathBuf::from)
             .ok_or(FileServiceError::ProjectNotFound)
     }

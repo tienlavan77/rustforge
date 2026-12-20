@@ -6,7 +6,6 @@ use tokio::{
     sync::oneshot,
     time::{Duration, timeout},
 };
-use tracing_subscriber::EnvFilter;
 
 use crate::{
     app_state::AppState,
@@ -22,9 +21,7 @@ pub async fn initialize() -> Result<(Settings, AppState), Box<dyn std::error::Er
     let settings = Settings::from_env()?;
 
     // Initialize logging.
-    let filter = EnvFilter::try_new(&settings.log_level)?;
-
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    super::logging::LogService::initialize(&std::env::current_dir()?, &settings.log_level)?;
 
     tracing::info!(
         environment = %settings.environment,
@@ -58,9 +55,10 @@ pub async fn run_server(
     settings: Settings,
     app_state: AppState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    verify_migrations(&app_state.db)
-        .await
-        .map_err(|_| std::io::Error::other("schema_incompatible"))?;
+    verify_migrations(&app_state.db).await.map_err(|error| {
+        tracing::error!(error = %error, "Database migration compatibility check failed");
+        std::io::Error::other("schema_incompatible")
+    })?;
     // Reconcile the durable MCP registry before binding the public listener.
     // Reconcile registry MCP bền vững trước khi bind listener công khai.
     app_state
@@ -81,6 +79,10 @@ pub async fn run_server(
         address = %address,
         "ForgeRust server started"
     );
+    // Resume only durably checkpointed turns; shutdown abort releases the session locks.
+    // Chỉ resume lượt có checkpoint bền vững; abort khi shutdown giải phóng khóa session.
+    let chat_service = app_state.chat_sessions.clone();
+    let chat_recovery = tokio::spawn(async move { chat_service.resume_pending_sessions().await });
 
     // Run HTTP server.
     let server_result = {
@@ -106,6 +108,7 @@ pub async fn run_server(
             // Receive Ctrl+C or SIGTERM.
             _ = shutdown_signal() => {
                 app_state.mcp_http.begin_draining();
+                app_state.agent_profiles.begin_invocation_draining();
                 tracing::info!(
                     timeout_seconds = 30,
                     "Starting graceful shutdown"
@@ -135,7 +138,10 @@ pub async fn run_server(
 
     // Stop child project workers before closing the shared server pool.
     // Dừng các worker project con trước khi đóng pool dùng chung của server.
+    chat_recovery.abort();
+    let _ = chat_recovery.await;
     app_state.workers.stop_all().await;
+    app_state.agent_profiles.drain_invocations().await;
 
     // Close database connection pool.
     tracing::info!("Closing database connection pool...");
@@ -159,7 +165,11 @@ pub async fn run_server(
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (settings, app_state) = initialize().await?;
 
-    run_server(settings, app_state).await
+    let result = run_server(settings, app_state).await;
+    if let Err(error) = &result {
+        tracing::error!(error = %error, "ForgeRust server failed");
+    }
+    result
 }
 
 /// Wait for Ctrl+C or SIGTERM.

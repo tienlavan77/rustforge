@@ -1,5 +1,9 @@
-//! HTTP route and authorization coverage for skill ingestion.
-//! Kiểm thử route HTTP và authorization cho ingest skill.
+//! HTTP route and authorization coverage for skill ingestion on disposable MariaDB schemas.
+//! Kiểm thử route HTTP và authorization cho ingest skill trên schema MariaDB disposable.
+
+mod support {
+    pub mod mcp_http;
+}
 
 use axum::{
     body::{Body, to_bytes},
@@ -10,7 +14,6 @@ use forgerust::{
     app_state::AppState,
     cli::command::Cli,
     config::AuthSettings,
-    infrastructure::database::{migration::run_migrations, pool::create_pool},
     modules::skills::{
         ingest::{SkillIngestRequest, SkillIngestSource, ingest},
         model::{SkillMetadata, SkillScope},
@@ -20,6 +23,7 @@ use forgerust::{
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
+use support::mcp_http::Fixture;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -119,9 +123,8 @@ async fn user_token(pool: &sqlx::MySqlPool, settings: &AuthSettings) -> String {
 /// Kiểm tra router production bắt xác thực và project isolation.
 #[tokio::test]
 async fn live_project_skill_search_is_authenticated_and_isolated() {
-    let settings = forgerust::config::Settings::from_env().unwrap();
-    let pool = create_pool(&settings.database).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let fixture = Fixture::isolated().await;
+    let pool = fixture.state.db.clone();
     let suffix = Uuid::new_v4().simple().to_string();
     let a = sqlx::query(
         "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,0,'stopped')",
@@ -245,15 +248,15 @@ async fn live_project_skill_search_is_authenticated_and_isolated() {
         .execute(&pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
 }
 
 /// Verify authenticated non-Admin callers are rejected before search execution.
 /// Kiểm tra user đã xác thực nhưng không phải Admin bị từ chối trước search.
 #[tokio::test]
 async fn non_admin_skill_search_is_forbidden() {
-    let settings = forgerust::config::Settings::from_env().unwrap();
-    let pool = create_pool(&settings.database).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let fixture = Fixture::isolated().await;
+    let pool = fixture.state.db.clone();
     let suffix = Uuid::new_v4().simple().to_string();
     let project = sqlx::query(
         "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,0,'stopped')",
@@ -291,15 +294,15 @@ async fn non_admin_skill_search_is_forbidden() {
         .execute(&pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
 }
 
 /// Verify unknown project paths return not found before catalog search.
 /// Kiểm tra project không tồn tại trả not found trước khi search catalog.
 #[tokio::test]
 async fn unknown_project_skill_search_returns_not_found() {
-    let settings = forgerust::config::Settings::from_env().unwrap();
-    let pool = create_pool(&settings.database).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let fixture = Fixture::isolated().await;
+    let pool = fixture.state.db.clone();
     let auth = AuthSettings {
         jwt_secret: "skill-api-not-found-secret-32".into(),
         jwt_issuer: "ForgeRust".into(),
@@ -321,15 +324,15 @@ async fn unknown_project_skill_search_returns_not_found() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    fixture.cleanup().await;
 }
 
 /// Verify oversized query parameters are rejected by the shared bounds.
 /// Kiểm tra query vượt giới hạn bị reject bởi bounded domain.
 #[tokio::test]
 async fn oversized_skill_search_query_is_bad_request() {
-    let settings = forgerust::config::Settings::from_env().unwrap();
-    let pool = create_pool(&settings.database).await.unwrap();
-    run_migrations(&pool).await.unwrap();
+    let fixture = Fixture::isolated().await;
+    let pool = fixture.state.db.clone();
     let suffix = Uuid::new_v4().simple().to_string();
     let project = sqlx::query(
         "INSERT INTO projects(name,slug,root_path,is_active,status) VALUES (?,?,?,0,'stopped')",
@@ -370,4 +373,5 @@ async fn oversized_skill_search_query_is_bad_request() {
         .execute(&pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
 }

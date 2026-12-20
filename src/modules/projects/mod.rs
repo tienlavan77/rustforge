@@ -1,6 +1,7 @@
 //! Project CRUD routes, models, services, and filesystem metadata integration.
 //! Routes CRUD project, model, service và tích hợp metadata filesystem.
 
+pub mod code_tools;
 pub mod dto;
 pub mod dto_excerpt;
 pub mod excerpt_handler;
@@ -9,7 +10,7 @@ pub mod handler;
 pub mod index_handler;
 pub mod model;
 mod project_file;
-mod repository;
+pub(crate) mod repository;
 pub mod search_handler;
 pub mod service;
 pub mod worker_handler;
@@ -68,6 +69,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/projects/{id}/search",
             get(search_handler::search_project),
+        )
+        .route(
+            "/api/admin/projects/{id}/code-search",
+            axum::routing::post(code_tools::search),
+        )
+        .route(
+            "/api/admin/projects/{id}/code-read",
+            axum::routing::post(code_tools::read),
         )
         .route(
             "/api/projects/{id}/index/files",

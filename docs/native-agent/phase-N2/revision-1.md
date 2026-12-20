@@ -1,0 +1,44 @@
+# Native Agent — Phase N2, Revision 1: Anthropic Messages transport
+
+**Trạng thái: PLANNED.** [N1 report](../phase-N1/revision-1-rp.md) ghi nhận PASS local cho contract offline, gồm 8 test contract và full regression 425 pass, 0 fail, 4 ignored trên working tree được mô tả trong report. Đây không phải bằng chứng HTTP, MCP live hay Remote CI. Kế hoạch tổng: [Native Agent Plan](../../native-agent/plan.md).
+
+## 1. Phạm vi
+
+Tự viết transport Rust cho `POST /v1/messages` và decoder SSE sau contract N1. Dùng HTTP client Rust có TLS; không tích hợp hoặc vendor `anthropic-sdk-rust`. Bản đã tải chỉ dùng để tham khảo. Không spawn Claude Code, `claude-agent-acp`, Node.js hoặc ACP process. Không đổi routing, config, runner, broker, tests hay hành vi ACP Codex/Claude. Native OpenAI/Codex để sau.
+
+N2 hoàn thành **một request/stream** và kiểm thử serialization cho request tiếp theo có tool result. **N3** mới nối catalog và thực thi qua MCP `forgerust`/FileService/EditWorkspace. **N4** quản lý transcript, vòng lặp nhiều request, deadline toàn lượt và dọn tool task. **N5** mới mở CLI routing cho native. Không chạy API thật trong N2.
+
+## 2. Nối vào contract N1
+
+- Đọc `NativeProvider`, `NativeEventStream`, `NativeRequest`, `Envelope`, `ToolArguments`, `Cancellation` và test N1 bằng ForgeRust search/read có checksum trước khi sửa. Kiểm tra skill ForgeRust/Rust trước khi viết code. Tách HTTP/DTO/SSE trong module nội bộ `src/modules/agent/anthropic/`; tránh sửa state machine nếu không cần.
+- `NativeRequest` hiện chỉ có backend, correlation và boundary. Bổ sung payload request **typed, có giới hạn, do host tạo** cho prompt/lịch sử đã chọn; hoặc mở rộng interface bằng một input typed tương đương và cập nhật fake provider. Không lấy prompt/lịch sử từ provider state ngầm; không deserialize kiểu trusted context từ wire. Không lưu transcript lâu dài trong transport.
+- Mọi `Envelope` dùng correlation từ host request, không dùng ID do API trả để xác định session/turn/request. Giữ provider tool ID riêng để serialize kết quả. Catalog hiện chỉ có `file_read`, `code_read`, `code_search`, `code_grep`; fixture có thể cung cấp definitions cho đúng catalog đã cấp. `direct_text_only` không gửi tools và từ chối tool call. Không thêm quyền edit vào N2.
+- Giữ thứ tự content blocks gốc trong **projection có giới hạn, do host sở hữu** để serialize lại assistant message khi cần continuation (không tái dựng từ text hiển thị hoặc tool result). Nếu cần mở rộng contract để chuyển projection, mô tả và test riêng; không giữ full raw response. Request kế tiếp dùng request ID host mới cùng turn theo N1.
+
+## 3. HTTP, credential và lỗi
+
+- Chọn HTTP client có TLS đã phù hợp với workspace, hoặc thêm dependency HTTP tối thiểu có giải thích và lockfile nếu cần. Sở hữu client/policy ở ForgeRust; không dùng SDK để chạy tool.
+- Default production endpoint `https://api.anthropic.com/v1/messages`. Chỉ nhận endpoint/model từ host config có allowlist; không nhận từ prompt/tool args. Kiểm tra scheme/host/port/path trước khi gắn credential. Chặn redirect tự động và proxy ngầm từ environment cho đường gọi trực tiếp. HTTP loopback chỉ qua constructor/harness test nội bộ với key giả, không mở đường bypass ở production.
+- Key lấy lúc khởi chạy từ secret do host cấp, gửi qua `x-api-key`; không hard-code key, không log header. Pin `anthropic-version` theo tài liệu Anthropic chính thức tại thời điểm triển khai, ghi giá trị đã chọn và contract test chính xác; không lấy version từ SDK đã tải hoặc nhầm với model ID. Gửi `Content-Type: application/json`, `Accept: text/event-stream`, `stream: true`, model đã allowlist và `max_tokens` hữu hạn. Chặn request serialize quá quota trước khi gửi.
+- Timeout có giới hạn cho lúc mở request/nhận headers, idle giữa các lần đọc và tổng thời gian request (dùng deadline tuyệt đối, ping không kéo dài deadline tổng). Baseline N2 **không tự retry**: không replay POST có thể đã tới provider, không retry sau delta hay tool call; trả lỗi typed cho host quyết định ở phase sau.
+- Map riêng credential/config/status/provider/transport/protocol/limit/timeout/cancel theo taxonomy N1. Kiểm tra status và content type trước khi parse SSE. Error body bỏ qua hoặc đọc prefix hữu hạn; không `.text()` nguyên body. Không đưa key, raw prompt, body, URL tùy biến, tool arguments, lỗi HTTP thô hay raw transcript vào `Debug`/log/report.
+
+## 4. Decoder SSE và wire mapping
+
+- Đọc body theo chunk, xử lý phân mảnh UTF-8, LF/CRLF, dòng `data:` nhiều dòng, comment và ping. Kiểm tra byte trước khi mở rộng buffer hoặc gọi JSON parser. Giới hạn riêng cho line/frame, tổng byte wire (kể cả ping/unknown event), số block/event, request và tool JSON. Không cấp phát mảng theo index do peer gửi. Phối hợp với quota N1: mỗi event/result mặc định 65,536 byte; tổng accepted 1,048,576 byte, 256 event/result, 8 pending. Wire quota riêng không thay thế quota turn; ghi rõ ngưỡng và MAX/MAX+1 trong test.
+- Kiểm tra thứ tự `message_start` → `content_block_start/delta/stop` → `message_delta`/`message_stop`. Text delta phát theo thứ tự. Tool block lưu ID/name theo index hữu hạn, nối `input_json_delta` có quota; chỉ chuyển thành `ToolCall` sau `content_block_stop` và khi `ToolArguments` xác nhận object đầy đủ. Chặn ID trùng, block/index sai, fragment thừa/malformed, tool ngoài catalog và trường override phạm vi. Không dispatch tool từ decoder.
+- Ghi nhận `stop_reason` nhưng **chỉ phát `Stop` khi đã xác nhận `message_stop`** và tất cả block hợp lệ đã đóng. `tool_use` là chờ host result, không phải success; `end_turn` hợp lệ mới có thể thành success theo N1. EOF sớm, upstream SSE `error`, reason không hỗ trợ (ví dụ `max_tokens`), hoặc thiếu terminal frame không được coi là thành công. Ping không tạo domain event. Unknown event bỏ qua có quota nếu không đổi state; block/delta không hỗ trợ ảnh hưởng dữ liệu hoặc tool phải fail rõ, không giả completion.
+- Test request continuation giữ đúng thứ tự: assistant message chứa tool-use blocks với provider ID gốc, tiếp theo user message chứa `tool_result` gắn đúng `tool_use_id` (và `is_error` khi cần). Host tạo result; không gửi host ticket/session/project ID thay cho provider ID. Không gọi MCP, đọc filesystem hay tự mở server mới trong transport.
+
+## 5. Cancel và ownership
+
+`Cancellation` N1 hiện là cờ hợp tác, không tự đánh thức I/O đang chờ. Dùng tín hiệu awaitable có semantics không mất wakeup (giữ tính idempotent), hoặc tích hợp trực tiếp tín hiệu hủy awaitable của host với contract. Kiểm tra hủy trước khi gửi, trong lúc chờ headers, lúc chờ body và trước khi phát event; race cancellation/deadline với I/O. Ưu tiên stream được poll trực tiếp, sở hữu HTTP response, không reader task chạy tách rời. Cancel/timeout/drop phải nhả response/body và không phát thêm event; nếu bắt buộc có task phụ, sở hữu handle và kiểm chứng stop/join có giới hạn. N2 chứng minh dừng đọc/nhả tài nguyên **phía client**; không claim upstream ngừng suy luận hay không tính phí. Cleanup cả lượt và tool task thuộc N4.
+
+## 6. Kiểm thử và acceptance offline
+
+1. Fake HTTP trên loopback, port động, key giả: kiểm tra method/path/headers/body; thiếu config/credential, model/endpoint không hợp lệ, redirect không follow (đích thứ hai không nhận request), non-2xx/body lớn, content type sai, không replay. Không dùng credential hoặc endpoint thật.
+2. SSE fixtures: text streaming trước khi kết thúc; TCP chunking, UTF-8 phân mảnh, CRLF, comment/ping; hợp nhất tool JSON và serialize continuation đúng thứ tự/ID; malformed JSON, index/ID sai, ID trùng, EOF trước `message_stop`, stop reason không hỗ trợ, lỗi giữa stream; kiểm thử ở đúng ngưỡng và vượt ngưỡng kể cả frame kéo dài không delimiter.
+3. Server giả giữ headers/body để test cancel và timeout ngay khi I/O đang chờ, không cần gửi thêm chunk; quan sát stream đóng/drop và task harness kết thúc. So sánh sentinel để xác nhận log/lỗi đã redact. Không dùng sleep làm bằng chứng duy nhất; dùng đồng bộ fixture và deadline hữu hạn.
+4. Kiểm tra lại symbol mới/callers/tests bằng `code_search` + `code_read` có checksum. `cargo fmt --all && cargo fmt --all --check`; `git diff --check`; `CARGO_INCREMENTAL=0 cargo check --all-targets`; chạy test native, ACP/MCP/FileService và full `CARGO_INCREMENTAL=0 cargo test --all-targets --no-fail-fast -- --test-threads=1` với DB test cô lập nếu đủ điều kiện. Đối chiếu manifest/checksum ACP theo N0/N1; không checkout/reset thay đổi có sẵn. Ignored không tính PASS; thiếu môi trường ghi rõ BLOCKED/NOT RUN.
+
+**Bàn giao N3** khi transport và offline tests đạt, khả năng cancel HTTP phía client có bằng chứng, contract N1 không bị regress và phần ACP giữ nguyên. Ghi `revision-1-rp.md` với SHA/dirty tree, file/checksum, version/model fixture, giới hạn, kết quả fail/pass/ignored và các gate chưa làm. Native MCP/live, staged edit, CLI native, Remote CI và Claude ACP live/discovery không được nghiệm thu bằng N2. Không commit/push hay chạy paid smoke nếu chưa được phép.

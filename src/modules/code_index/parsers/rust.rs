@@ -52,6 +52,7 @@ impl LanguageParser for RustParser {
             shadowed: BTreeSet::new(),
         };
         visitor.visit_file(&file);
+        disambiguate_declarations(&mut visitor.symbols);
 
         let tests = file.items.iter().filter_map(test_candidate).collect();
         Ok(ParseResult {
@@ -65,6 +66,25 @@ impl LanguageParser for RustParser {
             scopes: visitor.scopes,
             bindings: visitor.bindings,
         })
+    }
+}
+
+/// Give repeated Rust declarations distinct keys while preserving every source occurrence.
+/// Cấp key riêng cho khai báo Rust lặp và giữ đầy đủ từng vị trí source.
+/// Syntax parsing includes all cfg branches; a shared name is not proof of one declaration.
+/// Parse cú pháp bao gồm mọi nhánh cfg; cùng tên không chứng minh là cùng khai báo.
+fn disambiguate_declarations(symbols: &mut [SymbolIndex]) {
+    let mut counts = BTreeMap::<String, usize>::new();
+    for symbol in symbols.iter() {
+        *counts.entry(symbol.symbol_key.clone()).or_default() += 1;
+    }
+    let mut occurrences = BTreeMap::<String, usize>::new();
+    for symbol in symbols {
+        if counts[&symbol.symbol_key] > 1 {
+            let occurrence = occurrences.entry(symbol.symbol_key.clone()).or_default();
+            *occurrence += 1;
+            symbol.symbol_key = format!("{}@declaration:{}", symbol.symbol_key, occurrence);
+        }
     }
 }
 

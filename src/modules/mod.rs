@@ -4,8 +4,11 @@
 // Business modules
 // Các module nghiệp vụ của ứng dụng.
 
+pub(crate) mod agent;
+pub mod agent_profiles;
 pub mod appsettings;
 pub mod auth;
+pub mod chat_sessions;
 pub mod code_index;
 pub mod files;
 pub mod git;

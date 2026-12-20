@@ -929,3 +929,150 @@ Ignored remote:
 - **Remote CI exact code/config SHA 07cb042: PASS**, thay trạng thái NOT RUN trước đó trong phạm vi ba workflows nêu trên.
 - Báo cáo bổ sung này là thay đổi docs-only sau SHA đã nghiệm thu; không đồng nhất SHA commit report tiếp theo với SHA source/config đã test.
 - **Toàn Phase 1/Revision 10 vẫn PARTIAL**: Claude live/contract còn blocked bởi prerequisite version; discovery trap/hooks/plugins full matrix, host UI approval, OS Ctrl-C và exhaustive live descendant accounting vẫn chưa được xác minh. Remote PASS không đóng thay các gate đó.
+
+
+## Revision 11 — Claude fail-closed, PTY Ctrl-C và detached descendant accounting (2026-12-12)
+
+Trạng thái: **PARTIAL toàn Phase 1**. Revision 11 bổ sung version admission Claude, PTY Ctrl-C evidence và descendant containment matrix. Claude live/discovery vẫn blocked đúng guard; không giả lập bằng Codex.
+
+### Tóm tắt report trước khi bổ sung
+
+Revision 10 đã có AgentRunner Linux namespace, gateway/MCP broker, Codex live completion/file_read/stream/cancel, Remote CI exact SHA `07cb042` PASS trên ba workflow và full local regression **413 passed / 0 failed / 2 ignored**. Các gap còn lại là Claude contract/live do Claude Code 2.1.314 thấp hơn minimum 2.1.328, external MCP/config discovery matrix, OS Ctrl-C thật và exhaustive detached descendant accounting. Giữ nguyên các bằng chứng và giới hạn đó; Revision 11 chỉ bổ sung các kiểm tra mới.
+
+### Code và contract
+
+- Thêm `src/cli/commands/agent_contract.rs`: probe Claude `--version` bằng executable thật, env sạch, stdout <=256 byte, timeout 10 giây; chỉ chấp nhận version >=2.1.328. Marker môi trường không thay thế probe.
+- Sửa `agent.rs`: fail-closed Claude branch và lifecycle log `ctrl_c_received`; không mở Claude adapter/MCP khi contract discovery/runner chưa được xác minh.
+- Thêm `tests/agent_claude_contract.rs`: forged marker bị reject; binary thật 2.1.314 trả unsupported_version trước spawn/model.
+- Thêm PTY harness `tests/support/agent_pty.py` và test opt-in `codex_cli_real_pty_ctrl_c`: controlling terminal thật, gửi byte Ctrl-C, kiểm tra cancel/ack/leader/broker/scratch/pipe.
+- Mở rộng `agent_runner_detached_exit_matrix`: descendant gọi setsid, thử escape filesystem, các mode success/error/timeout/cancel/caller-abort; kiểm tra inherited pipes đóng. Evidence phân biệt containment/PID namespace với host-wide reap.
+
+### Evidence mới
+
+| Boundary | Kết quả |
+| --- | --- |
+| Claude actual version | **PASS fail-closed**: local 2.1.314 bị unsupported_version; không spawn adapter/MCP/model |
+| Claude forged marker | **PASS**: executable `true` + marker 999.0.0 vẫn bị reject |
+| PTY Ctrl-C live | **PASS opt-in local**: Ctrl-C thật, cancel requested/acknowledged, cancelled result, leader exit, broker/scratch cleanup, stdout đóng |
+| PTY accounting | **PASS trong phạm vi run**: 11 owned processes observed, 0 còn executing; không claim host-wide reap |
+| Detached matrix | **PASS local** cho 5 mode; setsid descendant bị containment, escape ngoài namespace bị chặn, pipe đóng |
+| Claude discovery | **NOT VERIFIED/BLOCKED**: upstream source vẫn mặc định settingSources user/project/local và merge user MCP/hooks; binary dưới minimum |
+
+### Validation source cuối
+
+- fmt/check/diff: PASS.
+- Agent unit: **16 passed / 0 failed / 0 ignored**.
+- CLI: **1 passed / 0 failed / 0 ignored**.
+- Claude contract opt-in: **2 passed / 0 failed / 0 ignored**.
+- MCP: **7 passed / 0 failed / 0 ignored**.
+- file_read: **2 passed / 0 failed / 0 ignored**.
+- PTY Ctrl-C opt-in: **1 passed / 0 failed / 0 ignored**, 19.06 giây.
+- Full all-targets: **416 passed / 0 failed / 4 ignored**, **91 summaries**.
+- Ignored: Claude version-only (đã chạy riêng), PTY (đã chạy riêng), Codex live (Revision 10 opt-in), migration test cần R6_ISOLATED_DATABASE_URL fresh.
+
+### Acceptance còn lại
+
+- PASS local: Claude version fail-closed, forged-marker denial, PTY Ctrl-C Codex, bounded lifecycle flags và detached containment matrix.
+- NOT VERIFIED/BLOCKED: Claude upstream live/contract, external MCP/config discovery trap/hooks/plugins full matrix, host UI approval, exhaustive host-wide detached accounting/cgroup/subreaper.
+- Remote CI Revision 10 exact SHA 07cb042 vẫn PASS; Revision 11 source chưa commit/push nên chưa có Remote CI SHA mới.
+- Phase 1 vẫn **PARTIAL**, không dùng Codex/PTY evidence để đóng Claude/discovery/host-wide gates.
+
+## Revision 12 — Claude discovery fail-closed, PTY evidence và acceptance matrix (2026-12-12)
+
+Trạng thái: **PARTIAL toàn Phase 1**. Revision 12 xác nhận Claude version/contract fail-closed, bổ sung PTY/descendant evidence và rà soát upstream discovery. Không thể đóng Claude live/discovery vì binary hiện tại dưới minimum và upstream source còn merge user/project/local settings.
+
+### Tóm tắt report trước khi bổ sung
+
+Revision 11 đã ghi Claude thật 2.1.314 bị chặn trước spawn, forged marker bị từ chối, PTY Ctrl-C Codex PASS và detached containment matrix PASS trong phạm vi namespace. Full local regression Revision 11 đạt **416 passed / 0 failed / 4 ignored**. Remote CI Revision 10 trên SHA 07cb042 vẫn PASS. Các gap còn lại: Claude upstream contract/live, external MCP/config discovery, host UI approval và host-wide descendant accounting. Revision 12 giữ nguyên tất cả các giới hạn đó và bổ sung kiểm tra source/test mới.
+
+### Code và discovery contract
+
+- agent_contract.rs tiếp tục là boundary riêng cho Claude: probe binary thật bằng --version, env sạch, stdout bounded/timeout bounded; chỉ chấp nhận format X.Y.Z (Claude Code) và version >=2.1.328; không nhận version marker, prompt hay Codex result làm capability.
+- agent.rs: Claude có executable thật thì probe version trước khi mở adapter/MCP; version hợp lệ vẫn trả profile_unavailable[claude] vì setting-source, discovery, permission và runner contract chưa được cưỡng chế; Ctrl-C log lifecycle giữ riêng ctrl_c_received, cancel và cleanup.
+- Upstream Claude ACP source reference commit a2ed4e579da9f8b71350b4d4b0d598d5b0e9ae45 dùng settingSources=[user,project,local], merge user MCP/hooks/options và mcpServers trong session setup. Namespace mount không đủ để claim external discovery đã bị tắt.
+- Không mở Claude live bằng binary 2.1.314, không tự nâng binary, không tạo MCP canary giả rồi gọi đó là upstream acceptance.
+
+### Evidence mới
+
+| Boundary | Kết quả |
+| --- | --- |
+| Claude actual version | **PASS fail-closed**: 2.1.314 trả unsupported_version; adapter/MCP/model không spawn |
+| Forged marker | **PASS**: executable không phải Claude + marker version cao vẫn bị reject |
+| Claude CLI smoke | **PASS negative**: exit 1, stdout rỗng, unsupported_version |
+| PTY Ctrl-C | **PASS opt-in local**: Ctrl-C thật, cancel requested/acknowledged, cancelled result, broker/scratch cleanup, stdout đóng |
+| Descendant matrix | **PASS local** cho success/error/timeout/cancel/caller-abort; setsid containment và pipe-close evidence |
+| Host-wide reap | **NOT VERIFIED**: chỉ claim descendant containment trong PID namespace của run, không claim cgroup/subreaper/waitpid toàn host |
+| Claude discovery | **NOT VERIFIED/BLOCKED**: source reference còn user/project/local settings và merge MCP/hooks; version local không đạt |
+
+PTY evidence bounded: 11 owned processes observed, 0 executing sau deadline; không lưu raw transcript/stderr/provider key.
+
+### Validation source cuối
+
+- cargo fmt/check/diff: PASS.
+- Agent unit: **16 passed / 0 failed / 0 ignored**.
+- CLI: **1 passed / 0 failed / 0 ignored**.
+- Claude contract opt-in: **2 passed / 0 failed / 0 ignored**.
+- MCP: **7 passed / 0 failed / 0 ignored**.
+- file_read: **2 passed / 0 failed / 0 ignored**.
+- PTY Ctrl-C opt-in: **1 passed / 0 failed / 0 ignored**, 19.06 giây.
+- Full all-targets: **416 passed / 0 failed / 4 ignored**, **91 summaries**.
+- Python PTY helper AST: PASS; disposable schemas/roots: PASS cleanup.
+
+Full ignored: Claude version-only opt-in (đã chạy riêng), PTY opt-in (đã chạy riêng), Codex live opt-in Revision 10, migration test cần R6_ISOLATED_DATABASE_URL fresh.
+
+### Acceptance còn lại
+
+- PASS local: Claude version guard, forged-marker denial, actual PTY Ctrl-C, detached containment matrix và full regression.
+- NOT VERIFIED/BLOCKED: Claude upstream live/contract, user/project/external MCP canary behavior, hooks/plugins discovery denial, host UI approval, host-wide descendant accounting/cgroup/subreaper.
+- Remote CI exact SHA 07cb042 vẫn PASS; Revision 12 source chưa commit/push nên chưa có remote run mới.
+- Phase 1 tiếp tục **PARTIAL**. Không dùng Codex/PTY evidence để đóng Claude discovery hoặc host-wide security gates.
+### Revision 12 follow-up — Claude 2.1.346 và discovery policy guard (2026-12-12)
+
+- Claude CLI đã được cập nhật từ **2.1.314 lên 2.1.346**, vượt minimum `2.1.328`.
+- Thêm `ClaudeDiscoveryPolicy` trong `agent_contract.rs`: profile ForgeRust yêu cầu `setting_sources=[]`, external MCP/hooks/plugins đều false; `require_adapter_evidence(false)` trả `claude_discovery_policy_unavailable`.
+- Claude branch của CLI dùng policy này để giữ fail-closed dù version đã hợp lệ. Không dùng marker môi trường làm capability evidence.
+- Unit policy/version: **2 passed / 0 failed / 0 ignored**; fmt/check/diff PASS.
+- Máy hiện chưa có `claude-agent-acp` adapter upstream riêng để chạy contract/live hoặc canary discovery. Vì vậy không claim Claude live, MCP `tools/list`, hook/plugin denial hay user/project settings isolation.
+- Claude upstream reference vẫn cho thấy `settingSources=[user,project,local]` và merge MCP/hooks; profile live tiếp tục BLOCKED tới khi adapter/runner cung cấp evidence cưỡng chế policy này.
+
+Phase 1 vẫn **PARTIAL**.
+
+## Revision 13 — Chuẩn bị adapter Claude upstream riêng (2026-12-12)
+
+### Tóm tắt report trước khi bổ sung
+
+Revision 12 đã nâng Claude Code thật lên **2.1.346**, vượt minimum `2.1.328`, đồng thời thêm `ClaudeDiscoveryPolicy` fail-closed với setting sources rỗng và tắt external MCP/hooks/plugins. Unit policy/version đạt **2 passed / 0 failed / 0 ignored**; fmt/check/diff PASS. Tuy nhiên máy chưa có executable upstream riêng `claude-agent-acp`, nên Claude live, MCP discovery, hooks/plugins denial và user/project settings isolation vẫn BLOCKED/NOT VERIFIED. Phase 1 tiếp tục PARTIAL.
+
+### Phạm vi Revision 13 / Revision 13 scope
+
+- Đọc và áp dụng kế hoạch cài đặt/pin `claude-agent-acp` upstream riêng; không dùng Claude CLI thường hoặc Codex ACP để giả lập adapter.
+- Giữ `ClaudeDiscoveryPolicy` làm cổng fail-closed trước khi admit profile Claude; policy yêu cầu `setting_sources=[]`, external MCP/hooks/plugins đều false.
+- Giữ version probe trên executable Claude thật; marker môi trường không được dùng làm capability evidence.
+- Không tự cài package, tự đăng nhập, gửi prompt có phí, copy credential store hoặc đổi binary global khi chưa có upstream artifact và consent vận hành.
+- Không có thay đổi production mới ngoài guard/policy đã được xác nhận trong Revision 12; source hiện tại đã được hậu kiểm bằng `code_search -> code_read` cho `ClaudeDiscoveryPolicy`, policy test và Claude branch trong `agent::execute`.
+
+### Evidence và validation / Evidence and validation
+
+| Gate | Kết quả / Result |
+| --- | --- |
+| `ClaudeDiscoveryPolicy` source/readback | PASS; checksum FileService `sha256:8c4bac9791f21f2a65279649ce1a7110a56a4b5367adbc1233708134132b3834` |
+| Claude policy unit | PASS — **2 passed / 0 failed / 0 ignored** |
+| Agent library unit | PASS — **17 passed / 0 failed / 0 ignored** |
+| `cargo fmt --all --check` | PASS |
+| `cargo check --all-targets` | PASS; chỉ có existing warnings |
+| `git diff --check` | PASS |
+| Claude Code version | PASS preflight theo bằng chứng Revision 12: **2.1.346 >= 2.1.328** |
+| `claude-agent-acp` upstream executable | **BLOCKED** — chưa tồn tại artifact/path tuyệt đối đã pin trên máy |
+| Claude ACP initialize/session/MCP/live completion/cancel | **NOT RUN** — không có adapter riêng để chạy hợp lệ |
+| Remote CI exact SHA cho source Revision 13 | **NOT RUN** — source Revision 13 chưa commit/push |
+
+### Kết luận acceptance / Acceptance conclusion
+
+Theo Definition of Done của Revision 13:
+
+- **Claude upstream adapter:** BLOCKED — thiếu artifact `claude-agent-acp`.
+- **Claude contract/live:** NOT RUN.
+- **Claude discovery isolation:** NOT VERIFIED/BLOCKED; upstream reference còn merge setting sources user/project/local và MCP/hooks nếu không có adapter policy cưỡng chế.
+- **Phase 1:** vẫn **PARTIAL**.
+
+Không dùng kết quả Codex, PTY hoặc unit policy để thay thế live Claude evidence. Khi operator cung cấp adapter upstream có path/version/revision/checksum rõ ràng, bước tiếp theo là chạy executable/preflight, ACP handshake, MCP canary, completion/file_read, cancel và cleanup matrix; chỉ sau đó mới có thể nâng trạng thái theo bằng chứng thực tế.

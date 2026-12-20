@@ -420,6 +420,109 @@ print('namespace-pass',flush=True)
         );
     }
 
+    /// Account for namespace containment and pipe closure after every owned leader exit path.
+    /// Kiểm kê containment namespace và đóng pipe sau mọi nhánh thoát leader sở hữu.
+    #[tokio::test]
+    async fn agent_runner_detached_exit_matrix() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let script = r#"
+import os,sys,subprocess
+code = """import os,time,pathlib
+os.setsid()
+pathlib.Path('/work/descendant').write_text('fixture')
+try: pathlib.Path('/usr/escape').write_text('fixture'); os._exit(31)
+except OSError: pass
+print('detached-ready',flush=True)
+time.sleep(60)
+"""
+child=subprocess.Popen([sys.executable,'-I','-u','-c',code])
+mode=sys.argv[1]
+if mode=='success' or mode=='error':
+    assert sys.stdin.buffer.read(1)==b'x'
+    sys.exit(0 if mode=='success' else 17)
+import time
+time.sleep(60)
+"#;
+        for mode in ["success", "error", "timeout", "cancel", "caller-abort"] {
+            let mut command = AgentRunner::namespace_base();
+            command
+                .args(["/usr/bin/python3", "-I", "-u", "-c", script, mode])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = command.spawn().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut stderr = child.stderr.take().unwrap();
+            let mut ready = String::new();
+            timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ready, "detached-ready\n",
+                "{mode}: descendant must prove setsid and confinement"
+            );
+            if matches!(mode, "success" | "error") {
+                child.stdin.take().unwrap().write_all(b"x").await.unwrap();
+            }
+            let status = match mode {
+                "timeout" => {
+                    assert!(
+                        timeout(Duration::from_millis(100), child.wait())
+                            .await
+                            .is_err()
+                    );
+                    child.start_kill().unwrap();
+                    Some(
+                        timeout(Duration::from_secs(5), child.wait())
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                    )
+                }
+                "cancel" => {
+                    child.start_kill().unwrap();
+                    Some(
+                        timeout(Duration::from_secs(5), child.wait())
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                    )
+                }
+                "caller-abort" => {
+                    drop(child);
+                    None
+                }
+                _ => Some(
+                    timeout(Duration::from_secs(5), child.wait())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                ),
+            };
+            let mut tail = Vec::new();
+            timeout(Duration::from_secs(5), stdout.read_to_end(&mut tail))
+                .await
+                .expect("detached descendant must not keep stdout alive")
+                .unwrap();
+            let mut diagnostic = Vec::new();
+            timeout(Duration::from_secs(5), stderr.read_to_end(&mut diagnostic))
+                .await
+                .expect("detached descendant must not keep stderr alive")
+                .unwrap();
+            if mode == "success" {
+                assert!(status.unwrap().success());
+            }
+            if mode == "error" {
+                assert_eq!(status.unwrap().code(), Some(17));
+            }
+            // Closed inherited pipes prove containment of this fixture, not host-wide waitpid reap.
+            // Pipe kế thừa đã đóng chứng minh containment fixture này, không phải reap waitpid toàn host.
+            assert!(tail.is_empty());
+        }
+    }
+
     /// Exercise production HTTP admission without making a network request or exposing a credential.
     /// Kiểm tra admission HTTP production không gửi network request hoặc lộ credential.
     #[tokio::test]

@@ -30,6 +30,12 @@ pub struct AppState {
     /// Service for managing authentication.
     pub auth: AuthService,
     pub projects: ProjectService,
+    /// Admin-managed native agent profile service.
+    /// Service hồ sơ native agent do Admin quản lý.
+    pub agent_profiles: crate::modules::agent_profiles::AgentProfileService,
+    /// Persistent JSONL chat session service.
+    /// Service session chat JSONL bền vững.
+    pub chat_sessions: crate::modules::chat_sessions::ChatSessionService,
 
     /// Service quản lý mọi thao tác file trong project root.
     /// Shared service for all project-root filesystem operations.
@@ -64,7 +70,10 @@ impl AppState {
         let app_settings = AppSettingService::new(db.clone());
         let auth = AuthService::new(db.clone(), auth_settings);
         let projects = ProjectService::new(db.clone());
+        let agent_profiles = crate::modules::agent_profiles::AgentProfileService::new(db.clone());
         let files = FileService::new(db.clone());
+        let chat_sessions =
+            crate::modules::chat_sessions::ChatSessionService::new(db.clone(), files.clone());
         let workers = WorkerManager::new(db.clone(), worker_settings);
 
         Self {
@@ -72,6 +81,8 @@ impl AppState {
             app_settings,
             auth,
             projects,
+            agent_profiles,
+            chat_sessions,
             files,
             workers,
             mcp_http: crate::modules::mcp::http::HttpMcpState::default(),

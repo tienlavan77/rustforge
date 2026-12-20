@@ -70,8 +70,57 @@ pub async fn execute(command: ProjectCommand) -> Result<(), Box<dyn std::error::
             )
             .await
         }
+        ProjectCommand::Read {
+            project_id,
+            path,
+            symbol,
+            expected_sha256,
+            json,
+        } => execute_read(project_id, path, symbol, expected_sha256, json).await,
         command @ ProjectCommand::Create { .. } => execute_create(command).await,
     }
+}
+
+/// Read one indexed symbol through the bounded FileService/cache path.
+/// Đọc một symbol đã index qua đường FileService/cache có giới hạn.
+async fn execute_read(
+    project_id: Option<u64>,
+    path: String,
+    symbol: String,
+    expected_sha256: Option<String>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = create_project_cli_pool().await?;
+    let (id, files) = resolve_project_context(project_id, &pool).await?;
+    let cache = crate::modules::tools::code_read::CodeCache::new();
+    let response = crate::modules::tools::code_read::read_indexed_symbol_with_cache(
+        &files,
+        &cache,
+        id,
+        &path,
+        &symbol,
+        expected_sha256,
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!(
+            "Project: {}\nPath: {}\nLines: {}-{}\nSHA-256: {}\nStatus: {}\n\n{}",
+            response.project_id,
+            response.path,
+            response.start_line,
+            response.end_line,
+            response.sha256,
+            if response.stale_against_expected || response.stale_against_index {
+                "stale"
+            } else {
+                "current"
+            },
+            response.content
+        );
+    }
+    Ok(())
 }
 
 /// Execute project-scoped code search and format text or JSON output.

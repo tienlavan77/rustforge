@@ -19,10 +19,17 @@ impl AgentWorkspace {
         &self.0
     }
 
+    /// Preserve an uncertain invocation root for operator reconciliation without exposing content.
+    /// Giữ root invocation chưa rõ cho operator đối soát, không lộ nội dung.
+    pub(crate) fn retain(mut self) {
+        self.0 = PathBuf::new();
+    }
+
     /// Remove only this run's owned directory after child cleanup.
     /// Chỉ xóa directory do run này sở hữu sau khi dọn process con.
-    pub(crate) fn close(self) -> io::Result<()> {
-        fs::remove_dir_all(&self.0)
+    pub(crate) fn close(mut self) -> io::Result<()> {
+        let path = std::mem::take(&mut self.0);
+        fs::remove_dir_all(path)
     }
 }
 
@@ -30,6 +37,9 @@ impl Drop for AgentWorkspace {
     /// Clean up failed spawn paths without removing another run's directory.
     /// Dọn đường spawn lỗi mà không xóa directory của run khác.
     fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -100,6 +110,74 @@ impl FileService {
             return Err(io::Error::other("runner_runtime_invalid"));
         }
         Ok(canonical)
+    }
+
+    /// Hash a bounded host-selected source inventory without exposing its contents.
+    /// Hash inventory source bounded do host chọn, không lộ nội dung.
+    pub(crate) fn native_source_manifest_sha(path: &Path) -> io::Result<String> {
+        use std::io::Read;
+        let canonical = Self::agent_runtime_executable(path)?;
+        let mut bytes = Vec::new();
+        fs::File::open(canonical)?
+            .take(1_048_577)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > 1_048_576 {
+            return Err(io::Error::other("native_source_manifest_size"));
+        }
+        Ok(super::checksum::calculate(&bytes))
+    }
+
+    /// Hash a trusted executable in bounded chunks without bypassing the FileService boundary.
+    /// Hash executable tin cậy theo chunk bounded qua boundary FileService.
+    pub(crate) fn native_artifact_sha(path: &Path) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let canonical = Self::agent_runtime_executable(path)?;
+        let mut file = fs::File::open(canonical)?;
+        if file.metadata()?.len() > 1_073_741_824 {
+            return Err(io::Error::other("native_artifact_too_large"));
+        }
+        let mut hash = Sha256::new();
+        let mut bytes = [0; 65536];
+        loop {
+            let count = file.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&bytes[..count]);
+        }
+        Ok(format!("sha256:{:x}", hash.finalize()))
+    }
+
+    /// Check removal of a UUID-owned invocation root through the filesystem service boundary.
+    /// Kiểm tra xóa root invocation UUID qua boundary filesystem service.
+    #[cfg(test)]
+    pub(crate) fn native_invoke_exists(id: Uuid) -> io::Result<bool> {
+        Ok(std::env::current_dir()?
+            .join(".forgerust/tmp/native-invoke")
+            .join(id.to_string())
+            .try_exists()?)
+    }
+
+    /// Allocate an invocation-owned scratch directory with validated UUID and no symlink traversal.
+    /// Cấp scratch thuộc invocation với UUID hợp lệ và không đi qua symlink.
+    pub(crate) fn native_invoke_workspace(id: Uuid) -> io::Result<AgentWorkspace> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut parent = std::env::current_dir()?.canonicalize()?;
+        for part in [".forgerust", "tmp", "native-invoke"] {
+            parent.push(part);
+            match fs::DirBuilder::new().mode(0o700).create(&parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            if !fs::symlink_metadata(&parent)?.file_type().is_dir() {
+                return Err(io::Error::other("native_invocation_root_invalid"));
+            }
+        }
+        let root = parent.join(id.to_string());
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        Ok(AgentWorkspace(root))
     }
 
     /// Create private scratch under repository-local .forgerust/tmp with symlinks rejected.

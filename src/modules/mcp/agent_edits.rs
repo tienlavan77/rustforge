@@ -32,6 +32,9 @@ pub(super) struct EditContext {
     expires: Instant,
     revoked: AtomicBool,
     approval: std::sync::Mutex<Option<Uuid>>,
+    discarded: AtomicBool,
+    observations:
+        std::sync::Mutex<Vec<(String, std::sync::Weak<std::sync::Mutex<EntryObservation>>)>>,
 }
 
 /// Trusted host handle; never serialized into ACP/MCP declarations or tool arguments.
@@ -39,6 +42,33 @@ pub(super) struct EditContext {
 #[derive(Clone)]
 pub struct HostEditControl {
     pub(super) context: Arc<EditContext>,
+}
+
+/// Explicit observation outcomes never equate lost authority with confirmed deletion.
+/// Kết quả observation tường minh không đồng nhất mất quyền với xác nhận xóa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryObservation {
+    Absent,
+    StillPresent,
+    PermissionDenied,
+    SessionGone,
+    StorageError,
+}
+
+/// Host receipt holds no context, workspace, lease, source bytes or mutation capability.
+/// Receipt host không giữ context, workspace, lease, source hoặc quyền mutation.
+pub struct EntryReceipt {
+    state: Arc<std::sync::Mutex<EntryObservation>>,
+}
+impl EntryReceipt {
+    /// Inspect owner-published terminal evidence only after awaiting session close.
+    /// Xem riêng evidence terminal do owner công bố sau khi await session close.
+    pub fn after_close(&self) -> EntryObservation {
+        self.state
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(EntryObservation::StorageError)
+    }
 }
 
 /// Exact host-visible diff and immutable approval identity; staged bytes are never logged.
@@ -89,7 +119,16 @@ impl EditContext {
             expires: Instant::now() + lifetime,
             revoked: AtomicBool::new(false),
             approval: std::sync::Mutex::new(None),
+            discarded: AtomicBool::new(false),
+            observations: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Return immutable host project binding without exposing workspace or mutation capability.
+    /// Trả binding project host bất biến không lộ workspace hoặc quyền mutation.
+    #[cfg(test)]
+    pub(super) fn project(&self) -> u64 {
+        self.project_id
     }
 
     /// Reject expired/revoked contexts before host or agent mutations.
@@ -108,15 +147,55 @@ impl EditContext {
         if let Ok(mut approval) = self.approval.lock() {
             *approval = None;
         }
-        let _ = self.workspace.discard(self.project_id, &self.workspace_id);
+        if self
+            .workspace
+            .discard(self.project_id, &self.workspace_id)
+            .is_ok()
+        {
+            self.discarded.store(true, Ordering::Release);
+        }
     }
 
     /// Wait for an already admitted operation before revoking its session resources.
     /// Chờ operation đã được nhận trước khi thu hồi tài nguyên session.
-    pub(super) async fn shutdown(&self) {
+    pub(super) async fn shutdown(&self) -> io::Result<()> {
         self.revoked.store(true, Ordering::Release);
         let _guard = self.gate.lock().await;
         self.revoke();
+        let removed = self.discarded.load(Ordering::Acquire);
+        let mut observations = self
+            .observations
+            .lock()
+            .map_err(|_| io::Error::other("observation_unconfirmed"))?;
+        for (path, weak) in observations.drain(..) {
+            if let Some(receipt) = weak.upgrade() {
+                let status = match self.workspace.entry_observation(
+                    self.project_id,
+                    &self.workspace_id,
+                    &path,
+                ) {
+                    Ok(None) if removed => EntryObservation::Absent,
+                    Ok(None) => EntryObservation::SessionGone,
+                    Ok(Some(true)) => EntryObservation::StillPresent,
+                    Ok(Some(false)) => EntryObservation::SessionGone,
+                    Err(()) => EntryObservation::StorageError,
+                };
+                *receipt
+                    .lock()
+                    .map_err(|_| io::Error::other("observation_unconfirmed"))? = status;
+            }
+        }
+        // A missing workspace may be committed by an explicit host; never call that a discard.
+        // Workspace thiếu có thể do host commit tường minh; không gọi đó là discard.
+        if self
+            .workspace
+            .entry_observation(self.project_id, &self.workspace_id, "")
+            .map_err(|_| io::Error::other("workspace_cleanup_unconfirmed"))?
+            .is_some()
+        {
+            return Err(io::Error::other("workspace_cleanup_unconfirmed"));
+        }
+        Ok(())
     }
 
     /// Capture all staged base/content checksums and the exact workspace generation.
@@ -182,6 +261,58 @@ impl EditContext {
 }
 
 impl HostEditControl {
+    /// Register a bounded read-only receipt for an existing staged entry of this exact host binding.
+    /// Đăng ký receipt chỉ đọc bounded cho entry staged tồn tại của binding host chính xác này.
+    /// Before close, the returned boolean proves presence; the receipt remains SessionGone until shutdown.
+    /// Trước close, boolean chứng minh tồn tại; receipt vẫn SessionGone tới khi shutdown hoàn tất.
+    pub async fn observe_entry(
+        &self,
+        project: u64,
+        path: &str,
+    ) -> Result<(bool, EntryReceipt), EntryObservation> {
+        let c = &self.context;
+        let _guard = c.gate.lock().await;
+        if c.project_id != project || c.check().is_err() {
+            return Err(EntryObservation::PermissionDenied);
+        }
+        let path = crate::modules::files::path_policy::normalize_relative_path(path)
+            .map_err(|_| EntryObservation::PermissionDenied)?;
+        if path.is_empty()
+            || path.len() > 4096
+            || crate::modules::files::path_policy::is_denied_path(&path)
+        {
+            return Err(EntryObservation::PermissionDenied);
+        }
+        let present = c
+            .workspace
+            .entry_observation(project, &c.workspace_id, &path)
+            .map_err(|_| EntryObservation::StorageError)?
+            .ok_or(EntryObservation::SessionGone)?;
+        let state = Arc::new(std::sync::Mutex::new(EntryObservation::SessionGone));
+        let mut observations = c
+            .observations
+            .lock()
+            .map_err(|_| EntryObservation::StorageError)?;
+        observations.retain(|(_, weak)| weak.strong_count() > 0);
+        if observations.len() >= 256 {
+            return Err(EntryObservation::StorageError);
+        }
+        observations.push((path, Arc::downgrade(&state)));
+        Ok((present, EntryReceipt { state }))
+    }
+    /// Capture storage-only inspection without retaining this owner or granting commit rights.
+    /// Chụp inspection chỉ storage, không giữ owner này hoặc cấp quyền commit.
+    #[cfg(test)]
+    pub(crate) fn discard_probe(
+        &self,
+        path: &str,
+    ) -> crate::modules::tools::edit_overlay::DiscardProbe {
+        self.context.workspace.discard_probe(
+            self.context.project_id,
+            self.context.workspace_id.clone(),
+            path.into(),
+        )
+    }
     /// Read the exact current diff for explicit host review; this does not approve commit.
     /// Đọc diff hiện tại chính xác cho host review rõ ràng; chưa duyệt commit.
     pub async fn review(&self) -> io::Result<EditReview> {
@@ -271,6 +402,7 @@ impl HostEditControl {
         c.workspace
             .discard(c.project_id, &c.workspace_id)
             .map_err(redacted)?;
+        c.discarded.store(true, Ordering::Release);
         c.revoke();
         tracing::info!(
             profile = "staged_edit",

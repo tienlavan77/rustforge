@@ -1,6 +1,6 @@
 [package]
 name = "forgerust"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2024"
 autobins = false
 default-run = "forgerust-server"
@@ -12,6 +12,11 @@ path = "src/main.rs"
 [[bin]]
 name = "forgerust"
 path = "src/bin/forgerust.rs"
+
+[[test]]
+name = "native_cli_offline"
+path = "tests/native_cli_offline.rs"
+harness = false
 
 [dependencies]
 axum = "0.8.9"
@@ -34,7 +39,10 @@ sqlx = { version = "0.8", default-features = false,
 argon2="0.5"
 jsonwebtoken = "9"
 rpassword = "7"
+crossterm = "0.29"
+ratatui = "0.29"
 unicode-width = "0.2"
+unicode-segmentation = "1"
 libc = "0.2"
 rand = "0.8"
 sha2 = "0.10"
@@ -51,11 +59,19 @@ tree-sitter-css = "0.23"
 notify = "8"
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
-crossterm = "0.29"
 tower = { version = "0.5", features = ["util"] }
+
+# Keep large artifact verification bounded in debug acceptance runs.
+# Giữ thời gian xác minh artifact lớn hữu hạn khi nghiệm thu debug.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3

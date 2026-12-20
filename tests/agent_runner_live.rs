@@ -185,3 +185,39 @@ async fn codex_upstream_live_completion_mcp_and_cancel() {
     assert!(streaming_ok, "two live deltas required");
     assert!(cancelled_ok, "live cancellation not evidenced");
 }
+
+/// Exercise terminal-generated SIGINT in the real CLI after a live Codex text delta.
+/// Kiểm tra SIGINT do terminal phát trong CLI thật sau text delta Codex live.
+#[tokio::test]
+#[ignore = "explicit live consent and pinned FORGERUST_AGENT_* runtime/profile required"]
+async fn codex_cli_real_pty_ctrl_c() {
+    let runtime = PathBuf::from(std::env::var_os("FORGERUST_AGENT_RUNTIME").expect("runtime"));
+    let output = tokio::time::timeout(
+        Duration::from_secs(155),
+        tokio::process::Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                include_str!("support/agent_pty.py"),
+                env!("CARGO_BIN_EXE_forgerust"),
+            ])
+            .env(
+                "FORGERUST_CODEX_ACP",
+                runtime.join("@agentclientprotocol/codex-acp/dist/index.js"),
+            )
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success(), "PTY live test failed (redacted)");
+    let evidence: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(evidence["ctrl_c_sent_via_pty"], true);
+    assert_eq!(evidence["cancelled_result"], true);
+    assert_eq!(evidence["owned_processes_still_executing"], 0);
+    eprintln!("PTY evidence: {evidence}");
+}

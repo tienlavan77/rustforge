@@ -209,8 +209,11 @@ pub(super) async fn initialize(
                         | "write_file"
                         | "delete_file"
                         | "apply_patch"
+                        | "edit_review"
                         | "edit_commit"
                         | "edit_discard"
+                        | "cargo"
+                        | "git"
                 ) {
                     sqlx::query(
                         "UPDATE mcp_tools SET description=?, input_schema=?, schema_hash=? WHERE id=?",
@@ -238,8 +241,11 @@ pub(super) async fn initialize(
                     | "write_file"
                     | "delete_file"
                     | "apply_patch"
+                    | "edit_review"
                     | "edit_commit"
                     | "edit_discard"
+                    | "cargo"
+                    | "git"
             ) {
                 vec![("project", "admin")]
             } else {
@@ -353,8 +359,11 @@ pub(super) async fn stdio_visible_names(
                             | "write_file"
                             | "delete_file"
                             | "apply_patch"
+                            | "edit_review"
                             | "edit_commit"
                             | "edit_discard"
+                            | "cargo"
+                            | "git"
                     ))
         }),
         &rules,
@@ -435,8 +444,11 @@ async fn load(conn: &mut MySqlConnection) -> Result<Vec<ToolDefinition>, McpAdmi
                     | ("write_file", "write_file")
                     | ("delete_file", "delete_file")
                     | ("apply_patch", "apply_patch")
+                    | ("edit_review", "edit_review")
                     | ("edit_commit", "edit_commit")
                     | ("edit_discard", "edit_discard")
+                    | ("cargo", "cargo")
+                    | ("git", "git")
             )
             || caps != expected
         {

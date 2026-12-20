@@ -23,6 +23,26 @@ pub enum AppError {
     Forbidden,
     NotFound,
     Conflict(String),
+    UnprocessableEntity(String),
+    ServiceUnavailable,
+    BadGateway,
+    /// Upstream network connection failed before a response was received.
+    /// Kết nối upstream thất bại trước khi nhận response.
+    UpstreamTransport,
+    /// Upstream returned an HTTP failure status.
+    /// Upstream trả về HTTP status lỗi.
+    UpstreamHttp(u16),
+    /// Upstream response could not be decoded or violated its protocol contract.
+    /// Response upstream không giải mã được hoặc sai contract protocol.
+    UpstreamProtocol,
+    /// Upstream payload exceeded the bounded response limit.
+    /// Payload upstream vượt giới hạn response.
+    UpstreamPayloadLimit,
+    /// Provider failed after the turn and cleanup could not be confirmed.
+    /// Provider lỗi sau lượt chạy và chưa xác nhận cleanup.
+    UpstreamCleanup,
+    GatewayTimeout,
+    TooManyRequests,
 
     // Thông tin chi tiết chỉ được lưu ở server.
     // Internal details are only logged on the server.
@@ -34,6 +54,16 @@ impl AppError {
     /// Convert an application error into an HTTP status code.
     fn status_code(&self) -> StatusCode {
         match self {
+            Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::BadGateway
+            | Self::UpstreamTransport
+            | Self::UpstreamHttp(_)
+            | Self::UpstreamProtocol
+            | Self::UpstreamPayloadLimit
+            | Self::UpstreamCleanup => StatusCode::BAD_GATEWAY,
+            Self::GatewayTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
@@ -45,8 +75,60 @@ impl AppError {
 
     /// Xác định mã lỗi tương ứng.
     /// Determine the corresponding error code.
+    pub(crate) fn public_code(&self) -> String {
+        match self {
+            Self::UpstreamHttp(status) => format!("UPSTREAM_HTTP_{status}"),
+            Self::Conflict(message) if message.starts_with("Session is busy") => {
+                "SESSION_BUSY".into()
+            }
+            Self::Conflict(message) if message.starts_with("Agent profile changed") => {
+                "PROFILE_CHANGED".into()
+            }
+            Self::Conflict(message) if message.starts_with("Agent profile is disabled") => {
+                "PROFILE_DISABLED".into()
+            }
+            Self::Conflict(message) if message.starts_with("Chat turn cancelled") => {
+                "CANCELLED".into()
+            }
+            Self::Conflict(message) if message.starts_with("Project is inactive") => {
+                "PROJECT_INACTIVE".into()
+            }
+            Self::Conflict(message) if message.starts_with("Session is closed") => {
+                "SESSION_CLOSED".into()
+            }
+            Self::Conflict(message) if message.starts_with("Request ID was used") => {
+                "REQUEST_ID_REUSE".into()
+            }
+            Self::Conflict(message) if message.starts_with("Session file") => {
+                "SESSION_FILE_CONFLICT".into()
+            }
+            Self::Conflict(message)
+                if message.starts_with("Session timeline")
+                    || message.starts_with("Timeline snapshot") =>
+            {
+                "TIMELINE_CONFLICT".into()
+            }
+            Self::Conflict(message) if message.starts_with("Agent profile changed") => {
+                "PROFILE_CHANGED".into()
+            }
+            _ => self.error_code().as_str().to_string(),
+        }
+    }
+
+    /// Return the normalized error code used by logs and persisted turn state.
+    /// Trả mã lỗi chuẩn hóa dùng trong log và trạng thái lượt đã lưu.
     fn error_code(&self) -> ErrorCode {
         match self {
+            Self::UnprocessableEntity(_) => ErrorCode::UnprocessableEntity,
+            Self::ServiceUnavailable => ErrorCode::ServiceUnavailable,
+            Self::BadGateway => ErrorCode::BadGateway,
+            Self::UpstreamTransport => ErrorCode::UpstreamTransport,
+            Self::UpstreamHttp(_) => ErrorCode::UpstreamHttp,
+            Self::UpstreamProtocol => ErrorCode::UpstreamProtocol,
+            Self::UpstreamPayloadLimit => ErrorCode::UpstreamPayloadLimit,
+            Self::UpstreamCleanup => ErrorCode::UpstreamCleanup,
+            Self::GatewayTimeout => ErrorCode::GatewayTimeout,
+            Self::TooManyRequests => ErrorCode::TooManyRequests,
             Self::BadRequest(_) => ErrorCode::BadRequest,
             Self::Unauthorized => ErrorCode::Unauthorized,
             Self::Forbidden => ErrorCode::Forbidden,
@@ -60,6 +142,16 @@ impl AppError {
     /// Generate a safe message to return to the client.
     fn public_message(&self) -> String {
         match self {
+            Self::UnprocessableEntity(message) => message.clone(),
+            Self::ServiceUnavailable => "Agent invocation is not configured or enabled".into(),
+            Self::BadGateway => "Agent upstream failed".into(),
+            Self::UpstreamTransport => "Provider connection failed; check gateway/network".into(),
+            Self::UpstreamHttp(status) => format!("Provider returned HTTP {status}"),
+            Self::UpstreamProtocol => "Provider returned an invalid response".into(),
+            Self::UpstreamPayloadLimit => "Provider response exceeded the allowed limit".into(),
+            Self::UpstreamCleanup => "Provider failed and cleanup is unconfirmed".into(),
+            Self::GatewayTimeout => "Agent invocation timed out".into(),
+            Self::TooManyRequests => "Agent invocation capacity reached".into(),
             Self::BadRequest(message) => message.clone(),
 
             Self::Unauthorized => "Authentication is required".to_string(),
