@@ -71,6 +71,7 @@ pub fn project(event: &TimelineEvent) -> Option<ChatEvent> {
         TimelinePayload::AssistantText {
             content,
             final_segment,
+            ..
         } => (
             ChatEventKind::TextDelta,
             serde_json::json!({ "content": content, "final_segment": final_segment }),

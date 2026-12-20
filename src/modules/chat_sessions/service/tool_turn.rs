@@ -303,6 +303,10 @@ impl ChatSessionService {
                                 &invocation,
                                 request_id,
                                 TimelinePayload::AssistantText {
+                                    message: crate::modules::chat_sessions::timeline::MessageRef {
+                                        sequence: turn,
+                                        role: "assistant".into(),
+                                    },
                                     content: delta,
                                     final_segment: false,
                                 },

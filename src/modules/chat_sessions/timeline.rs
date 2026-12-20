@@ -20,9 +20,15 @@ const MAX_EVENTS: usize = 20_000;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TimelinePayload {
     UserMessage {
+        #[serde(default)]
+        message: MessageRef,
+        #[serde(default, skip_serializing)]
         content: String,
     },
     AssistantText {
+        #[serde(default)]
+        message: MessageRef,
+        #[serde(default, skip_serializing)]
         content: String,
         final_segment: bool,
     },
@@ -42,6 +48,26 @@ pub enum TimelinePayload {
         status: String,
         error_code: Option<String>,
     },
+}
+
+/// Reference to chat content owned by the canonical message JSONL file.
+/// Tham chiếu nội dung chat do file message JSONL nguồn chính sở hữu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRef {
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub role: String,
+}
+
+impl Default for MessageRef {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            role: String::new(),
+        }
+    }
 }
 
 /// A generated, checksum-bound large result, always inside this session directory.
@@ -173,11 +199,11 @@ fn validate(event: &TimelineEvent, expected: u64, session: &str) -> Result<(), A
         return Err(corrupt());
     }
     let valid = match &event.payload {
-        TimelinePayload::UserMessage { content } => {
-            !content.trim().is_empty() && content.len() <= 65536
+        TimelinePayload::UserMessage { message, .. } => {
+            message.sequence == event.turn_sequence && message.role == "user"
         }
-        TimelinePayload::AssistantText { content, .. } => {
-            !content.is_empty() && content.len() <= 1_048_576
+        TimelinePayload::AssistantText { message, .. } => {
+            message.sequence == event.turn_sequence && message.role == "assistant"
         }
         TimelinePayload::ToolCall {
             tool_call_id,
@@ -339,11 +365,37 @@ pub(crate) fn decode(bytes: &[u8], session: &str) -> Result<Vec<TimelineEvent>, 
             if line.len() > MAX_EVENT || events.len() >= MAX_EVENTS {
                 return Err(corrupt());
             }
-            events.push(serde_json::from_slice(line).map_err(|_| corrupt())?);
+            let mut event: TimelineEvent = serde_json::from_slice(line).map_err(|_| corrupt())?;
+            normalize_legacy_message_ref(&mut event);
+            events.push(event);
         }
     }
     validate_all(&events, session)?;
     Ok(events)
+}
+
+/// Upgrade legacy inline user/assistant events to references owned by message_file.
+/// Nâng cấp event user/assistant inline cũ thành tham chiếu tới message_file.
+fn normalize_legacy_message_ref(event: &mut TimelineEvent) {
+    match &mut event.payload {
+        TimelinePayload::UserMessage { message, .. }
+            if message.sequence == 0 || message.role.is_empty() =>
+        {
+            *message = MessageRef {
+                sequence: event.turn_sequence,
+                role: "user".into(),
+            };
+        }
+        TimelinePayload::AssistantText { message, .. }
+            if message.sequence == 0 || message.role.is_empty() =>
+        {
+            *message = MessageRef {
+                sequence: event.turn_sequence,
+                role: "assistant".into(),
+            };
+        }
+        _ => {}
+    }
 }
 
 /// Deterministic identity makes old-transcript projection safe to repeat after a crash.
@@ -378,6 +430,10 @@ pub(crate) fn reconcile(
 ) -> Result<(), AppError> {
     for turn in turns {
         let user = TimelinePayload::UserMessage {
+            message: MessageRef {
+                sequence: turn.sequence,
+                role: "user".into(),
+            },
             content: turn.owner.content.clone(),
         };
         let found = events.iter().find(|e| {
@@ -385,7 +441,7 @@ pub(crate) fn reconcile(
                 && matches!(e.payload, TimelinePayload::UserMessage { .. })
         });
         match found {
-            Some(e) if e.payload != user => return Err(corrupt()),
+            Some(e) if !same_message_ref(&e.payload, &user) => return Err(corrupt()),
             Some(_) => {}
             None => events.push(legacy_event(
                 session,
@@ -397,6 +453,10 @@ pub(crate) fn reconcile(
         }
         if let Some(agent) = &turn.agent {
             let payload = TimelinePayload::AssistantText {
+                message: MessageRef {
+                    sequence: turn.sequence,
+                    role: "assistant".into(),
+                },
                 content: agent.content.clone(),
                 final_segment: true,
             };
@@ -411,7 +471,7 @@ pub(crate) fn reconcile(
                     )
             });
             match found {
-                Some(e) if e.payload != payload => return Err(corrupt()),
+                Some(e) if !same_message_ref(&e.payload, &payload) => return Err(corrupt()),
                 Some(_) => {}
                 None => events.push(legacy_event(
                     session,
@@ -446,6 +506,56 @@ pub(crate) fn reconcile(
         return Err(corrupt());
     }
     validate_all(events, session)
+}
+
+/// Hydrate transient user/assistant text from the canonical message transcript.
+/// Nạp text tạm thời của user/assistant từ transcript message canonical.
+pub(crate) fn hydrate_messages(events: &mut [TimelineEvent], turns: &[ChatTurn]) {
+    for event in events {
+        let Some(turn) = turns
+            .iter()
+            .find(|turn| turn.sequence == event.turn_sequence)
+        else {
+            continue;
+        };
+        match &mut event.payload {
+            TimelinePayload::UserMessage { content, .. } => {
+                *content = turn.owner.content.clone();
+            }
+            TimelinePayload::AssistantText { content, .. } => {
+                *content = turn
+                    .agent
+                    .as_ref()
+                    .map(|agent| agent.content.clone())
+                    .unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compare persisted message references without treating transient live text as stored data.
+/// So sánh tham chiếu message đã lưu, không coi text runtime là dữ liệu persisted.
+fn same_message_ref(left: &TimelinePayload, right: &TimelinePayload) -> bool {
+    match (left, right) {
+        (
+            TimelinePayload::UserMessage { message: a, .. },
+            TimelinePayload::UserMessage { message: b, .. },
+        ) => a == b,
+        (
+            TimelinePayload::AssistantText {
+                message: a,
+                final_segment: af,
+                ..
+            },
+            TimelinePayload::AssistantText {
+                message: b,
+                final_segment: bf,
+                ..
+            },
+        ) => a == b && af == bf,
+        _ => left == right,
+    }
 }
 
 /// Read bounded canonical data through FileService only.
@@ -548,6 +658,10 @@ mod tests {
                 session,
                 1,
                 TimelinePayload::UserMessage {
+                    message: MessageRef {
+                        sequence: 1,
+                        role: "user".into(),
+                    },
                     content: "hello\nworld".into(),
                 },
             ),
@@ -555,16 +669,58 @@ mod tests {
                 session,
                 2,
                 TimelinePayload::AssistantText {
+                    message: MessageRef {
+                        sequence: 1,
+                        role: "assistant".into(),
+                    },
                     content: "reply".into(),
                     final_segment: true,
                 },
             ),
         ];
         let bytes = encode(&events, session).unwrap();
-        assert_eq!(decode(&bytes, session).unwrap(), events);
+        let decoded = decode(&bytes, session).unwrap();
+        assert_eq!(
+            decoded[0].payload,
+            TimelinePayload::UserMessage {
+                message: MessageRef {
+                    sequence: 1,
+                    role: "user".into()
+                },
+                content: String::new(),
+            }
+        );
+        assert_eq!(
+            decoded[1].payload,
+            TimelinePayload::AssistantText {
+                message: MessageRef {
+                    sequence: 1,
+                    role: "assistant".into()
+                },
+                content: String::new(),
+                final_segment: true,
+            }
+        );
         let mut gap = events.clone();
         gap[1].session_sequence = 3;
         assert!(encode(&gap, session).is_err());
+    }
+
+    /// Accept legacy inline message events and normalize them to message references.
+    /// Chấp nhận event inline cũ và chuẩn hóa thành tham chiếu message.
+    #[test]
+    fn legacy_inline_messages_are_upgraded_on_decode() {
+        let session = "abcdefabcdef";
+        let bytes = br#"{"schema_version":1,"event_id":"000000000001","session_id":"abcdefabcdef","session_sequence":1,"turn_sequence":1,"invocation_id":null,"request_id":null,"created_at":"now","payload":{"type":"user_message","content":"hello"}}
+{"schema_version":1,"event_id":"000000000002","session_id":"abcdefabcdef","session_sequence":2,"turn_sequence":1,"invocation_id":null,"request_id":null,"created_at":"now","payload":{"type":"assistant_text","content":"reply","final_segment":true}}
+"#;
+        let events = decode(bytes, session).unwrap();
+        assert!(
+            matches!(&events[0].payload, TimelinePayload::UserMessage { message, content } if message.sequence == 1 && message.role == "user" && content == "hello")
+        );
+        assert!(
+            matches!(&events[1].payload, TimelinePayload::AssistantText { message, content, .. } if message.sequence == 1 && message.role == "assistant" && content == "reply")
+        );
     }
     /// Persist each chat tool call/result and reject unknown names and broken correlation.
     /// Lưu call/result của mọi tool chat, từ chối tên lạ và correlation sai.
@@ -580,6 +736,10 @@ mod tests {
                 session,
                 1,
                 TimelinePayload::UserMessage {
+                    message: MessageRef {
+                        sequence: 1,
+                        role: "user".into(),
+                    },
                     content: "test tools".into(),
                 },
             )];
@@ -608,7 +768,10 @@ mod tests {
             result.invocation_id = Some("000000000def".into());
             events.push(result);
             let bytes = encode(&events, session).unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(decode(&bytes, session).unwrap(), events);
+            let decoded = decode(&bytes, session).unwrap();
+            assert!(
+                matches!(&decoded[0].payload, TimelinePayload::UserMessage { message: MessageRef { sequence: 1, role }, content } if role == "user" && content.is_empty())
+            );
             let mut invalid = events.clone();
             if let TimelinePayload::ToolCall { name, .. } = &mut invalid[1].payload {
                 *name = "unknown_tool".into();

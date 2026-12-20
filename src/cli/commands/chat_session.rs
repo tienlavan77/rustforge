@@ -799,7 +799,7 @@ async fn open_session(
         token,
         Method::GET,
         &format!("{root}/{id}?project_id={project}"),
-        None,
+        None::<&()>,
     )
     .await?;
     if history.session.status != "open" {
@@ -1842,6 +1842,27 @@ async fn display_timeline(
     mut tui: Option<&mut tui::ChatTui>,
 ) -> Result<()> {
     use crate::modules::chat_sessions::timeline::{TimelinePage, TimelinePayload};
+    let history: SessionHistory = request(
+        client,
+        token,
+        Method::GET,
+        &format!("{root}/{id}?project_id={project}"),
+        None::<&()>,
+    )
+    .await?;
+    let message_by_turn: std::collections::HashMap<u64, (&str, Option<&str>)> = history
+        .turns
+        .iter()
+        .map(|turn| {
+            (
+                turn.sequence,
+                (
+                    turn.owner.content.as_str(),
+                    turn.agent.as_ref().map(|a| a.content.as_str()),
+                ),
+            )
+        })
+        .collect();
     let mut rendered_entries = Vec::new();
     let mut tool_blocks = std::collections::HashMap::new();
     let mut tool_indices = std::collections::HashMap::<String, usize>::new();
@@ -1918,8 +1939,16 @@ async fn display_timeline(
                     grouped_turn = Some(event.turn_sequence);
                 }
                 match &event.payload {
-                    TimelinePayload::AssistantText { content, .. } => {
-                        grouped_response.push_str(&agent_entry(content));
+                    TimelinePayload::AssistantText {
+                        message,
+                        final_segment,
+                        ..
+                    } => {
+                        if *final_segment
+                            && let Some((_, Some(content))) = message_by_turn.get(&message.sequence)
+                        {
+                            grouped_response.push_str(&agent_entry(content));
+                        }
                     }
                     TimelinePayload::ToolCall {
                         name, arguments, ..
@@ -1947,12 +1976,14 @@ async fn display_timeline(
                     }
                     _ => {}
                 }
-            } else if let TimelinePayload::UserMessage { content } = &event.payload {
+            } else if let TimelinePayload::UserMessage { message, .. } = &event.payload {
                 if !grouped_response.is_empty() {
                     rendered_entries.push(std::mem::take(&mut grouped_response));
                     grouped_turn = None;
                 }
-                rendered_entries.push(user_entry(content));
+                if let Some((content, _)) = message_by_turn.get(&message.sequence) {
+                    rendered_entries.push(user_entry(content));
+                }
             }
         }
         match page.next_after {

@@ -154,7 +154,7 @@ impl ChatSessionService {
                 .iter()
                 .find(|t| t.request_id == request)
                 .ok_or(AppError::NotFound)?;
-            let records = self
+            let mut records: Vec<super::super::timeline::TimelineEvent> = self
                 .load_timeline(&mut conn, &mut row)
                 .await?
                 .into_iter()
@@ -167,6 +167,7 @@ impl ChatSessionService {
                     e
                 })
                 .collect();
+            timeline::hydrate_messages(&mut records, &turns);
             (records, row.timeline_sha256.ok_or_else(timeline::corrupt)?)
         };
         let total = records.last().map_or(0, |e| e.session_sequence);
@@ -204,8 +205,9 @@ impl ChatSessionService {
     ) -> Result<TimelinePage, AppError> {
         let mut conn = self.lock(id).await?;
         let mut row = Self::row(&mut conn, owner, project, id).await?;
-        self.recover(&mut conn, &mut row).await?;
-        let events = self.load_timeline(&mut conn, &mut row).await?;
+        let turns = self.recover(&mut conn, &mut row).await?;
+        let mut events = self.load_timeline(&mut conn, &mut row).await?;
+        timeline::hydrate_messages(&mut events, &turns);
         timeline::page(
             &events,
             id,

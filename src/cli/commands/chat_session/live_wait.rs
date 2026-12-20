@@ -465,6 +465,10 @@ fn event_to_timeline(
         }
         crate::modules::chat_sessions::events::ChatEventKind::TextDelta => {
             TimelinePayload::AssistantText {
+                message: crate::modules::chat_sessions::timeline::MessageRef {
+                    sequence: event.turn_sequence,
+                    role: "assistant".into(),
+                },
                 content: event.payload["content"].as_str()?.into(),
                 final_segment: event.payload["final_segment"].as_bool().unwrap_or(false),
             }

@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod migrate;
 pub(crate) mod native_acceptance;
 pub mod project;
+pub mod server;
 pub mod skills;
 pub mod status;
 pub mod terminal;

@@ -88,8 +88,35 @@ pub async fn dispatch(command: CliCommand) {
                 std::process::exit(1);
             }
         }
-        CliCommand::Server => {
-            println!("Server command is not implemented yet.");
+        CliCommand::Server { command } => {
+            if let Err(error) = crate::cli::commands::server::execute(command) {
+                eprintln!("Server command failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Start => {
+            if let Err(error) = crate::cli::commands::server::execute(Some(
+                crate::cli::command::ServerCommand::Start,
+            )) {
+                eprintln!("Server start failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Restart => {
+            if let Err(error) = crate::cli::commands::server::execute(Some(
+                crate::cli::command::ServerCommand::Restart,
+            )) {
+                eprintln!("Server restart failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Stop => {
+            if let Err(error) = crate::cli::commands::server::execute(Some(
+                crate::cli::command::ServerCommand::Stop,
+            )) {
+                eprintln!("Server stop failed: {error}");
+                std::process::exit(1);
+            }
         }
 
         CliCommand::Migrate => {

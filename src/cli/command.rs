@@ -92,8 +92,21 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: GitCommand,
     },
-    /// Start the HTTP server.
-    Server,
+    /// Start, stop or restart the local HTTP server.
+    /// Khởi động, dừng hoặc khởi động lại HTTP server cục bộ.
+    Server {
+        #[command(subcommand)]
+        command: Option<ServerCommand>,
+    },
+    /// Start the local ForgeRust HTTP server (alias for `server start`).
+    /// Khởi động HTTP server ForgeRust cục bộ (bí danh của `server start`).
+    Start,
+    /// Restart the local ForgeRust HTTP server (alias for `server restart`).
+    /// Khởi động lại HTTP server ForgeRust cục bộ (bí danh của `server restart`).
+    Restart,
+    /// Stop the local ForgeRust HTTP server (alias for `server stop`).
+    /// Dừng HTTP server ForgeRust cục bộ (bí danh của `server stop`).
+    Stop,
 
     /// Run pending database migrations.
     Migrate,
@@ -110,6 +123,16 @@ pub enum CliCommand {
 
     /// Display application version.
     Version,
+}
+
+/// Local ForgeRust server lifecycle operations.
+/// Các thao tác lifecycle server ForgeRust cục bộ.
+#[derive(Debug, Subcommand)]
+pub enum ServerCommand {
+    Start,
+    Restart,
+    Stop,
+    Status,
 }
 
 /// Persistent session management commands.
