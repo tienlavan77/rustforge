@@ -141,38 +141,56 @@ impl ChatSessionService {
             return Err(AppError::BadRequest("Event limit must be 1..100".into()));
         }
         let mut conn = self.pool.acquire().await.map_err(db_error)?;
-        Self::row(&mut conn, owner, project, id).await?;
+        let row = Self::row(&mut conn, owner, project, id).await?;
         drop(conn);
-        let (records, sha) = if let Some(records) = self.live_events(owner, project, id, request)? {
-            let bytes = serde_json::to_vec(&records).map_err(|_| timeline::corrupt())?;
-            (records, store::hash(&bytes))
-        } else {
-            self.with_lock(id, "events_page", Some(request), async |conn| {
-                let mut row = Self::row(conn, owner, project, id).await?;
-                let turns = self.recover(conn, &mut row).await?;
-                let turn = turns
-                    .iter()
-                    .find(|t| t.request_id == request)
-                    .ok_or(AppError::NotFound)?;
-                let mut records: Vec<super::super::timeline::TimelineEvent> = self
-                    .load_timeline(conn, &mut row)
-                    .await?
-                    .into_iter()
-                    .filter(|e| {
-                        e.turn_sequence == turn.sequence
-                            && e.request_id.as_deref().is_none_or(|value| value == request)
-                    })
-                    .map(|mut e| {
-                        e.request_id = Some(request.into());
-                        e
-                    })
-                    .collect();
-                timeline::hydrate_messages(&mut records, &turns);
-                Ok((records, row.timeline_sha256.ok_or_else(timeline::corrupt)?))
-            })
-            .await?
-        };
-        let total = records.last().map_or(0, |e| e.session_sequence);
+        let (records, sha, durable_total) =
+            if let Some(records) = self.live_events(owner, project, id, request)? {
+                let bytes = serde_json::to_vec(&records).map_err(|_| timeline::corrupt())?;
+                (records, store::hash(&bytes), row.timeline_sequence)
+            } else {
+                // Reject a poll for a request absent from durable history before taking the
+                // session lock; a new POST may be persisting that request concurrently.
+                // Từ chối poll request chưa có trong history trước khi lấy lock; POST mới có thể
+                // đang persist request đó đồng thời.
+                let bytes = match store::read(&self.files, project, id).await {
+                    Ok(bytes) => bytes,
+                    Err(FileServiceError::FileNotFound) => return Err(AppError::NotFound),
+                    Err(error) => return Err(store::file_error(error)),
+                };
+                let turns = store::decode(&bytes, row.last_sequence)?;
+                if !turns.iter().any(|turn| turn.request_id == request) {
+                    return Err(AppError::NotFound);
+                }
+                self.with_lock(id, "events_page", Some(request), async |conn| {
+                    let mut row = Self::row(conn, owner, project, id).await?;
+                    let turns = self.recover(conn, &mut row).await?;
+                    let turn = turns
+                        .iter()
+                        .find(|t| t.request_id == request)
+                        .ok_or(AppError::NotFound)?;
+                    let mut records: Vec<super::super::timeline::TimelineEvent> = self
+                        .load_timeline(conn, &mut row)
+                        .await?
+                        .into_iter()
+                        .filter(|e| {
+                            e.turn_sequence == turn.sequence
+                                && e.request_id.as_deref().is_none_or(|value| value == request)
+                        })
+                        .map(|mut e| {
+                            e.request_id = Some(request.into());
+                            e
+                        })
+                        .collect();
+                    timeline::hydrate_messages(&mut records, &turns);
+                    Ok((
+                        records,
+                        row.timeline_sha256.ok_or_else(timeline::corrupt)?,
+                        row.timeline_sequence,
+                    ))
+                })
+                .await?
+            };
+        let total = records.last().map_or(durable_total, |e| e.session_sequence);
         if after > total || expected.is_some_and(|value| value != sha) {
             return Err(AppError::Conflict("Stale event snapshot or cursor".into()));
         }

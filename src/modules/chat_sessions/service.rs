@@ -958,9 +958,12 @@ impl ChatSessionService {
                 error_code: None,
             };
             turns.push(turn);
-            self.persist(conn, &mut row, &turns).await?;
             let pending_request_id = turns.last().ok_or(AppError::NotFound)?.request_id.clone();
             let pending_sequence = turns.last().ok_or(AppError::NotFound)?.sequence;
+            // Register before persisting the pending turn so a concurrent event poll sees this
+            // request as live instead of recovering the session under a competing lock.
+            // Đăng ký trước khi persist lượt pending để poll event đồng thời thấy request live,
+            // thay vì recovery session dưới một lock cạnh tranh.
             let events = self
                 .load_timeline(conn, &mut row)
                 .await?
@@ -968,6 +971,7 @@ impl ChatSessionService {
                 .filter(|event| event.turn_sequence == pending_sequence)
                 .collect();
             let (_live, mut cancel) = self.begin_live(&row, &pending_request_id, events)?;
+            self.persist(conn, &mut row, &turns).await?;
             let turn_started = std::time::Instant::now();
             let result = self
                 .tool_turn(
@@ -1043,8 +1047,8 @@ impl ChatSessionService {
     }
 }
 
-/// Project at most five complete exchanges without modifying durable history or active tool rounds.
-/// Chiếu tối đa năm lượt hoàn chỉnh, không sửa history bền vững hoặc vòng tool đang chạy.
+/// Project at most three complete exchanges without modifying durable history or active tool rounds.
+/// Chiếu tối đa ba lượt hoàn chỉnh, không sửa history bền vững hoặc vòng tool đang chạy.
 fn provider_history(
     turns: &[ChatTurn],
     content: &str,
@@ -1056,7 +1060,7 @@ fn provider_history(
         crate::modules::agent_profiles::chat::HISTORY_BYTES,
         summary,
     )?;
-    tracing::debug!(target: "forgerust::chat::context", policy="recent_five_v1", selected_exchanges=plan.selected, omitted_exchanges=plan.omitted, context_bytes=plan.bytes, context_degraded=plan.degraded, "provider context planned");
+    tracing::debug!(target: "forgerust::chat::context", policy="recent_three_v1", selected_exchanges=plan.selected, omitted_exchanges=plan.omitted, context_bytes=plan.bytes, context_degraded=plan.degraded, "provider context planned");
     Ok(plan.request)
 }
 

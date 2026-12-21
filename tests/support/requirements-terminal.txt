@@ -1,0 +1,3 @@
+# Terminal emulator used only by offline PTY acceptance tests.
+# Emulator terminal chỉ dùng cho nghiệm thu PTY offline.
+pyte==0.8.2

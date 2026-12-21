@@ -1,4 +1,4 @@
-//! Phase 0–1 context reproduction and deterministic five-exchange acceptance.
+//! Phase 0–1 context reproduction and deterministic three-exchange acceptance.
 //! Reproduction Phase 0–1 và nghiệm thu projection năm lượt xác định.
 
 use super::*;
@@ -21,10 +21,10 @@ async fn reader_released(pool: &sqlx::MySqlPool, id: &str) {
     panic!("fixture reader advisory lock did not close");
 }
 
-/// Keep the five newest complete exchanges for short and arbitrarily long source histories.
+/// Keep the three newest complete exchanges for short and arbitrarily long source histories.
 /// Giữ năm lượt hoàn chỉnh mới nhất cho history nguồn ngắn hoặc dài tùy ý.
 #[test]
-fn context_recent_five_matrix_preserves_transcript() {
+fn context_recent_three_matrix_preserves_transcript() {
     for count in [0, 5, 8, 50, 51, 120] {
         let mut turns: Vec<_> = (1..=count).map(turn).collect();
         for item in &mut turns {
@@ -33,10 +33,10 @@ fn context_recent_five_matrix_preserves_transcript() {
         }
         let before = store::encode(&turns).unwrap();
         let request = provider_history(&turns, "current", None).unwrap();
-        assert_eq!(request.messages.len(), count.min(5) as usize * 2 + 1);
+        assert_eq!(request.messages.len(), count.min(3) as usize * 2 + 1);
         assert_eq!(request.messages.last().unwrap().content, "current");
         if count > 5 {
-            assert_eq!(request.messages[0].content, format!("user-{}", count - 4));
+            assert_eq!(request.messages[0].content, format!("user-{}", count - 2));
         }
         assert_eq!(before, store::encode(&turns).unwrap());
     }
@@ -69,7 +69,7 @@ fn context_validated_summary_stays_in_current_user_message() {
             .content
             .ends_with("continue")
     );
-    assert_eq!(request.messages.len(), 11);
+    assert_eq!(request.messages.len(), 7);
     request.validate().unwrap();
 }
 
@@ -146,7 +146,7 @@ fn context_legacy_byte_reproduction_and_degraded_suffix() {
     assert!(all.validate().is_err());
     let plan =
         crate::modules::chat_sessions::context::plan(&turns, "current", HISTORY_BYTES).unwrap();
-    assert_eq!(plan.selected, 5);
+    assert_eq!(plan.selected, 3);
     assert_eq!(before, store::encode(&turns).unwrap());
     turns[7].agent.as_mut().unwrap().content = "x".repeat(HISTORY_BYTES);
     let plan =
@@ -175,8 +175,8 @@ fn context_status_and_error_matrix() {
     turns[8].status = "pending".into();
     turns[8].agent = None;
     let plan = crate::modules::chat_sessions::context::plan(&turns, "new", HISTORY_BYTES).unwrap();
-    assert_eq!(plan.selected, 5);
-    assert_eq!(plan.omitted, 2);
+    assert_eq!(plan.selected, 3);
+    assert_eq!(plan.omitted, 4);
     plan.request.validate().unwrap();
     assert!(matches!(
         provider_history(&[], "  ", None),
@@ -212,7 +212,7 @@ fn context_round_guard_preserves_protocol_blocks() {
     assert_eq!(history[1]["output"].as_str().unwrap().len(), 8 * 1_048_576);
 }
 
-/// Send the five-exchange projection over both real wire adapters and retain the active call/result pair.
+/// Send the three-exchange projection over both real wire adapters and retain the active call/result pair.
 /// Gửi projection năm lượt qua hai wire adapter thật và giữ cặp call/result đang hoạt động.
 #[tokio::test]
 async fn context_fake_provider_pair_and_zero_dispatch() {
@@ -326,7 +326,7 @@ async fn context_fake_provider_pair_and_zero_dispatch() {
             let all = bodies.lock().unwrap();
             let key = if anthropic { "messages" } else { "input" };
             assert_eq!(all.len(), 2);
-            assert_eq!(all[0][key].as_array().unwrap().len(), 11);
+            assert_eq!(all[0][key].as_array().unwrap().len(), 7);
             assert_eq!(all[1][key], before);
             assert!(all[1][key].to_string().contains("provider-call"));
         }

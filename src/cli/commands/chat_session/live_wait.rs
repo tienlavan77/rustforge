@@ -101,7 +101,13 @@ pub(super) fn event_text(
                 if *is_error { "✗" } else { "✓" }
             ))
         }
-        TimelinePayload::AssistantText { content, .. } => Some(super::agent_entry(content)),
+        TimelinePayload::AssistantText { content, .. } => Some(
+            super::safe_chat_text(content)
+                .lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
         TimelinePayload::TurnStatus { .. } | TimelinePayload::UserMessage { .. } => None,
     }
 }
@@ -361,6 +367,10 @@ impl EmptyFallback for String {
 /// Events delivered from a background turn to the single terminal renderer.
 /// Sự kiện từ lượt chạy nền gửi về renderer terminal duy nhất.
 pub(super) enum LiveEvent {
+    CancelResult {
+        request_id: String,
+        accepted: bool,
+    },
     Output {
         request_id: String,
         text: String,

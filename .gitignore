@@ -13,3 +13,6 @@
 /installer/target/
 /dist/
 /scripts/distribution/__pycache__/
+
+# Python terminal acceptance fixtures
+/tests/support/__pycache__/

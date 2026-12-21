@@ -21,6 +21,7 @@ struct Fixture {
     sessions: Vec<Value>,
     created: usize,
     messages: Vec<(String, String)>,
+    profile_switches: usize,
 }
 
 type Shared = Arc<Mutex<Fixture>>;
@@ -106,6 +107,27 @@ async fn delete(State(state): State<Shared>, Path(id): Path<String>) -> StatusCo
     StatusCode::NO_CONTENT
 }
 
+/// Bind a profile without creating another session, matching the current API contract.
+/// Bind profile không tạo session khác, khớp contract API hiện tại.
+async fn select_agent(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    assert_eq!(query.get("project_id").map(String::as_str), Some("10"));
+    assert_eq!(body["profile_id"], 1);
+    let mut state = state.lock().unwrap();
+    let item = state
+        .sessions
+        .iter()
+        .find(|s| s["id"] == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    state.profile_switches += 1;
+    Ok(Json(item))
+}
+
 /// Record only ordinary messages and return one synthetic completed exchange.
 /// Chỉ ghi tin nhắn thông thường và trả một lượt hoàn thành tổng hợp.
 async fn message(
@@ -127,8 +149,8 @@ async fn message(
     )
 }
 
-/// Run the real CLI with synthetic authentication and controlled stdin; no secrets are inherited.
-/// Chạy CLI thật với xác thực tổng hợp và stdin kiểm soát; không kế thừa secret.
+/// Run isolated CLI commands while keeping the pipe producer open until quit completes.
+/// Chạy CLI biệt lập và giữ producer pipe mở tới khi quit hoàn tất.
 async fn run(state: Shared, input: &str) -> String {
     let app = Router::new()
         .route(
@@ -143,13 +165,18 @@ async fn run(state: Shared, input: &str) -> String {
         .route("/api/admin/chat/sessions/{id}", get(history).delete(delete))
         .route("/api/admin/chat/sessions/{id}/reopen", post(reopen))
         .route("/api/admin/chat/sessions/{id}/messages", post(message))
+        .route("/api/admin/chat/sessions/{id}/agent", post(select_agent))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fixture_home =
+        std::env::temp_dir().join(format!("forgerust-chat-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&fixture_home).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_forgerust"))
         .args(["chat", "--project-id", "10"])
         .env_clear()
+        .env("HOME", &fixture_home)
         .env("FORGERUST_SERVER_URL", format!("http://{address}"))
         .env("FORGERUST_ADMIN_TOKEN", "synthetic-jwt")
         .stdin(Stdio::piped())
@@ -160,12 +187,14 @@ async fn run(state: Shared, input: &str) -> String {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.as_bytes()).await.unwrap();
-    drop(stdin);
+    stdin.flush().await.unwrap();
     let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
+    drop(stdin);
     server.abort();
+    std::fs::remove_dir_all(&fixture_home).unwrap();
     assert!(
         output.status.success(),
         "CLI failed: {}",
@@ -179,7 +208,7 @@ async fn run(state: Shared, input: &str) -> String {
 #[tokio::test]
 async fn terminal_session_lifecycle() {
     let state = Shared::default();
-    let output = run(state.clone(), "::session new\n1\n::session list\n::session new\n::session use 000000000001\n::session use bad\n::session use ffffffffffff\n::session delete 000000000002\n::session\n::new\n::section new\nhello\n::session delete 000000000001\n::session list\n::session new\n1\n::quit\n").await;
+    let output = run(state.clone(), "::agent use 1\n::session new\n::session list\n::session new\n::session use 000000000001\n::session use bad\n::session use ffffffffffff\n::session delete 000000000002\n::session\n::new\n::section new\nhello\n::session delete 000000000001\n::session list\n::session new\n::quit\n").await;
     let state = state.lock().unwrap();
     assert_eq!(state.created, 3);
     assert_eq!(state.sessions.len(), 1);
@@ -192,7 +221,7 @@ async fn terminal_session_lifecycle() {
     assert!(!output.contains("Agent>"));
     assert!(!output.contains("Bạn>"));
     assert!(output.contains("* 000000000001"));
-    assert!(output.contains("Session command failed"));
+    assert!(output.contains("Local command failed"));
     assert!(output.contains("Chưa chọn session."));
     assert!(output.contains("000000000003"));
 }
@@ -213,19 +242,20 @@ async fn lazy_creation_and_resume() {
     assert!(state.messages.iter().all(|(id, _)| id == "000000000001"));
 }
 
-/// Agent commands list/select without reaching the provider or changing an old session.
-/// Lệnh agent list/select không tới provider hoặc đổi session cũ.
+/// Agent selection preserves the current session instead of allocating a new one.
+/// Chọn agent giữ session hiện tại thay vì tạo session mới.
 #[tokio::test]
 async fn agent_selection_inside_chat() {
     let state = Shared::default();
     let output = run(
         state.clone(),
-        "::agent list\n::agent use 0\n::agent use 1\nhello\n::agent use 1\n::quit\n",
+        "::agent list\n::agent use 0\n::agent use 1\n::session new\nhello\n::agent use 1\n::quit\n",
     )
     .await;
     let state = state.lock().unwrap();
-    assert_eq!(state.created, 2);
-    assert_eq!(state.sessions.len(), 2);
+    assert_eq!(state.created, 1);
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(state.profile_switches, 1);
     assert_eq!(
         state.messages,
         vec![("000000000001".into(), "hello".into())]

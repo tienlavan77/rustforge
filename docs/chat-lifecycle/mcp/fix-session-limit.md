@@ -364,7 +364,7 @@ Bản sửa tối thiểu được coi là hoàn thành khi:
 - Dừng chọn history tại exchange gần nhất không vừa; không nhảy qua lấy exchange xa hơn. Nếu message mới vẫn fit thì dispatch với `context_degraded`; không fit phần bắt buộc thì `CONTEXT_BUDGET_EXCEEDED`, zero dispatch.
 - Đây là bounded projection, chưa phải compaction hay nhớ dài hạn. Nội dung ngoài năm lượt vẫn nằm nguyên trong message_file; chưa có summary tự động cho chúng.
 - Provider continuation handle và auto-resume server là hai tính năng riêng. Cả hai ngoài scope Phase 0–1 này.
-- Policy nội bộ hiện chốt cố định `recent_five_v1`, không thêm flag/profile field trong bản tối thiểu; có thể mở cấu hình ở phase sau.
+- Policy nội bộ hiện chốt cố định `recent_three_v1`: mỗi message lấy ba exchange hoàn chỉnh gần nhất; không thêm flag/profile field trong bản tối thiểu. Summary checkpoint chỉ bổ sung prefix cũ đã xác thực khi session đủ dài.
 - Phase 0–1 giữ guard kích thước chuỗi tool đang chạy có sẵn, nhưng báo lỗi context riêng khi vượt. Token counting, budget payload thực/model, summary checkpoint và continuation provider thuộc Phase 2–4.
 
 Làm rõ theo owner: năm exchange là cửa sổ history cũ trong context, không phải giới hạn request, turn, tool call hay provider round. Phase 0–1 không thêm trần đếm tác vụ hoặc đổi giới hạn lưu trữ hiện có.

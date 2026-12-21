@@ -39,8 +39,8 @@ impl Drop for LiveGuard {
 }
 
 impl ChatSessionService {
-    /// Register after the pending transcript is durable, under the session advisory lock.
-    /// Đăng ký sau khi transcript pending bền vững, dưới khóa advisory session.
+    /// Register before pending persistence so concurrent event polling sees the live request.
+    /// Đăng ký trước khi persist pending để polling event đồng thời thấy request đang chạy.
     pub(super) fn begin_live(
         &self,
         row: &ChatSession,

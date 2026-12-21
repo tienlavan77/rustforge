@@ -1,5 +1,5 @@
-//! Pure five-exchange provider projection; durable transcripts and active tool chains stay intact.
-//! Projection provider thuần giữ năm lượt; không cắt transcript bền vững hoặc chuỗi tool đang chạy.
+//! Pure three-exchange provider projection; durable transcripts and active tool chains stay intact.
+//! Projection provider thuần giữ ba lượt; không cắt transcript bền vững hoặc chuỗi tool đang chạy.
 
 use super::model::ChatTurn;
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     shared::error::AppError,
 };
 
-pub(crate) const RECENT_EXCHANGES: usize = 5;
+pub(crate) const RECENT_EXCHANGES: usize = 3;
 const ROUND_HISTORY_BYTES: usize = 8 * 1_048_576;
 
 /// Preserve the active protocol chain verbatim and apply its existing serialized byte guard.
@@ -30,7 +30,7 @@ pub(crate) struct ContextPlan {
     pub degraded: bool,
 }
 
-/// Select a contiguous suffix of at most five completed exchanges within the byte budget.
+/// Select a contiguous suffix of at most three completed exchanges within the byte budget.
 /// Chọn đuôi liên tiếp tối đa năm lượt hoàn chỉnh trong budget byte.
 /// Reserve the current message first and stop at the first oversized exchange, never skip it.
 /// Chừa chỗ message mới trước, dừng tại lượt không vừa đầu tiên, không nhảy qua để lấy lượt cũ hơn.

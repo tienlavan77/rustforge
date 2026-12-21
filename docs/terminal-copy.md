@@ -1,5 +1,11 @@
 # Kế hoạch Native Copy View cho Chat TUI
 
+> Lịch sử thiết kế alternate-screen. Chat inline hiện thay hướng này: dùng scrollback/selection
+> native mặc định; F2 chỉ còn là pager transcript tùy chọn. Xem
+> [terminal-inline-plan.md](chat-lifecycle/terminal-inline-plan.md) và
+> [hướng dẫn inline](chat-lifecycle/terminal-inline-usage.md). Các mục bên dưới giữ làm lịch sử,
+> không phải contract của renderer inline mới.
+
 ## Mục tiêu
 
 Cho phép người dùng dùng native selection của Terminal.app trên macOS để quét chuột và copy toàn bộ transcript, kể cả nội dung nằm ngoài viewport TUI, mà không cần OSC 52 hay cài clipboard utility trên Ubuntu Server.

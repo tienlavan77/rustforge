@@ -1,5 +1,5 @@
-//! Persistent terminal chat with a fixed Unicode composer and HTTP session lifecycle.
-//! Chat terminal bền vững với vùng nhập Unicode cố định và lifecycle session qua HTTP.
+//! Persistent inline terminal chat with a Unicode composer and HTTP session lifecycle.
+//! Chat terminal inline bền vững với composer Unicode và lifecycle session qua HTTP.
 
 use crate::{
     cli::{
@@ -13,10 +13,7 @@ use crossterm::{
     event::{KeyCode, KeyEventKind, KeyModifiers},
     execute,
     style::{Color, Print, ResetColor, SetBackgroundColor, SetForegroundColor},
-    terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode, size,
-    },
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size},
 };
 use reqwest::{Client, Method};
 use serde::{Serialize, de::DeserializeOwned};
@@ -29,9 +26,12 @@ use std::{
 };
 use tokio::sync::mpsc::unbounded_channel;
 use unicode_width::UnicodeWidthChar;
+mod display_model;
+mod inline_renderer;
 mod input_broker;
 mod live_wait;
 mod output;
+mod terminal_guard;
 mod tui;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -113,10 +113,9 @@ pub async fn execute(
     let broker =
         input_broker::InputBroker::start(io::stdin().is_terminal() && io::stdout().is_terminal());
     if let Some(tui) = chat_tui.as_mut() {
+        tui.bind_input(broker.control());
         tui.push(format!("ForgeRust Chat  •  Project {project}"));
-        tui.push("────────────────────────────────────────────────────────");
-        tui.push("Commands: ::agent list | ::agent use <id> | ::session new|list|use <id>|delete <id> | ::edit begin|status|diff|discard | ::quit");
-        tui.push("::quit thoát; ::login đăng nhập lại; ::logout đăng xuất; ::retry gửi lại request chưa rõ kết quả.");
+        tui.push("::help · F2 xem transcript · ESC/Ctrl+C dừng lượt");
     } else {
         println!("ForgeRust Chat  •  Project {project}");
         println!("────────────────────────────────────────────────────────");
@@ -166,6 +165,7 @@ pub async fn execute(
     let mut active_session: Option<SessionInfo> = None;
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_started: Option<Instant> = None;
+    let mut cancel_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut queued: VecDeque<String> = VecDeque::new();
     let mut input_history: Vec<String> = Vec::new();
     let mut composer = String::new();
@@ -173,6 +173,7 @@ pub async fn execute(
     let mut history_index: Option<usize> = None;
     let mut draft = String::new();
     let mut pending_profile_message: Option<String> = None;
+    let mut idle_interrupt: Option<Instant> = None;
     if let Some(session) = current.as_ref() {
         input_history = load_prompt_history(&client, &token, &root, project, session).await?;
     }
@@ -192,6 +193,7 @@ pub async fn execute(
                 Err(error) => format!("::session list: {error}"),
             };
             render_chat_output(chat_tui.as_mut(), &text, "> ", &composer, cursor)?;
+            active_response = false;
         }
         while let Ok(event) = live_receiver.try_recv() {
             match event {
@@ -244,6 +246,11 @@ pub async fn execute(
                                 )?;
                             }
                         } else {
+                            let text = if append_to_response {
+                                format!("\n{text}")
+                            } else {
+                                text
+                            };
                             render_chat_output(chat_tui.as_mut(), &text, "> ", &composer, cursor)?;
                             if append_to_response {
                                 active_response = true;
@@ -257,6 +264,24 @@ pub async fn execute(
                         }
                     }
                 }
+                live_wait::LiveEvent::CancelResult {
+                    request_id,
+                    accepted,
+                } => {
+                    if active_input
+                        .as_ref()
+                        .is_some_and(|input| input.request_id == request_id)
+                    {
+                        cancel_task = None;
+                        let text = if accepted {
+                            "Đã gửi yêu cầu dừng; đang chờ kết quả lượt hiện tại…"
+                        } else {
+                            "Chưa xác nhận yêu cầu dừng; vẫn theo dõi lượt hiện tại. Nhấn ESC để thử lại."
+                        };
+                        render_chat_output(chat_tui.as_mut(), text, "> ", &composer, cursor)?;
+                        active_response = false;
+                    }
+                }
                 live_wait::LiveEvent::Finished { request_id, result } => {
                     if !active_input
                         .as_ref()
@@ -265,6 +290,9 @@ pub async fn execute(
                         continue;
                     }
                     active_task = None;
+                    if let Some(task) = cancel_task.take() {
+                        task.abort();
+                    }
                     active_input = None;
                     active_session = None;
                     if let Some(ui) = chat_tui.as_mut() {
@@ -278,6 +306,22 @@ pub async fn execute(
                         Ok(turn) => {
                             if let Some(session) = &mut current {
                                 session.last_sequence = session.last_sequence.max(turn.sequence);
+                                if session.title.is_none() {
+                                    session.title = Some(
+                                        turn.owner
+                                            .content
+                                            .lines()
+                                            .next()
+                                            .unwrap_or_default()
+                                            .trim()
+                                            .chars()
+                                            .take(160)
+                                            .collect(),
+                                    );
+                                    if let Some(ui) = chat_tui.as_mut() {
+                                        ui.set_session_title(session.title.as_deref());
+                                    }
+                                }
                             }
                             if let Some(agent) = turn.agent {
                                 let footer = turn
@@ -330,9 +374,13 @@ pub async fn execute(
 
         // Drain an input burst in order, then paint once. Bound the batch so
         // agent output still gets a turn even while the user scrolls.
+        if !broker.interactive() && (active_input.is_some() || listing) {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            continue;
+        }
         let mut had_input = false;
         let mut redraw = false;
-        for _ in 0..64 {
+        for _ in 0..if broker.interactive() { 64 } else { 1 } {
             let Some(event) = broker.try_recv() else {
                 break;
             };
@@ -341,8 +389,20 @@ pub async fn execute(
                 input_broker::InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                     redraw = true;
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            // Ctrl+C is intentionally left to the terminal in native copy view.
+                        KeyCode::Char('c')
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && active_input.is_none() =>
+                        {
+                            if composer.is_empty()
+                                && idle_interrupt
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                            {
+                                break 'chat;
+                            }
+                            composer.clear();
+                            cursor = 0;
+                            history_index = None;
+                            idle_interrupt = Some(Instant::now());
                         }
                         KeyCode::F(2)
                             if key.modifiers.is_empty()
@@ -358,7 +418,10 @@ pub async fn execute(
                                 }
                             }
                         }
-                        KeyCode::Esc => {
+                        KeyCode::Esc | KeyCode::Char('c')
+                            if key.code == KeyCode::Esc
+                                || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
                             if let Some(ui) = chat_tui.as_mut() {
                                 if ui.is_native_copy() {
                                     ui.resume_from_pager()?;
@@ -371,36 +434,58 @@ pub async fn execute(
                                     "{root}/{}/cancel?project_id={project}&request_id={}",
                                     session.id, input.request_id
                                 );
-                                let _ = request::<bool, ()>(
-                                    &client,
-                                    &token,
-                                    Method::POST,
-                                    &cancel_url,
-                                    None,
-                                )
-                                .await;
-                                if let Some(task) = active_task.take() {
-                                    task.abort();
+                                if cancel_task.is_some() {
+                                    continue;
                                 }
-                                active_input = None;
-                                active_session = None;
-                                active_started = None;
-                                if let Some(ui) = chat_tui.as_mut() {
-                                    ui.set_working(None);
-                                }
+                                let (client, token, sender, request_id) = (
+                                    client.clone(),
+                                    token.clone(),
+                                    live_sender.clone(),
+                                    input.request_id.clone(),
+                                );
+                                cancel_task = Some(tokio::spawn(async move {
+                                    let accepted = matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            request::<bool, ()>(
+                                                &client,
+                                                &token,
+                                                Method::POST,
+                                                &cancel_url,
+                                                None
+                                            )
+                                        )
+                                        .await,
+                                        Ok(Ok(_))
+                                    );
+                                    let _ = sender.send(live_wait::LiveEvent::CancelResult {
+                                        request_id,
+                                        accepted,
+                                    });
+                                }));
                                 render_chat_output(
                                     chat_tui.as_mut(),
-                                    "Đã hủy lượt hiện tại.",
+                                    "Đang yêu cầu dừng lượt hiện tại…",
                                     "> ",
                                     &composer,
                                     cursor,
                                 )?;
+                                active_response = false;
                             }
                         }
-                        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        KeyCode::Enter
+                            if key
+                                .modifiers
+                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                        {
                             if chat_tui.as_ref().is_some_and(|ui| ui.is_native_copy()) {
                                 continue;
                             }
+                            composer.insert(cursor, '\n');
+                            cursor += 1;
+                            history_index = None;
+                        }
+                        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             composer.insert(cursor, '\n');
                             cursor += 1;
                             history_index = None;
@@ -417,7 +502,18 @@ pub async fn execute(
                             }
                             let line = line.trim().to_owned();
                             if line.starts_with("::") {
+                                active_response = false;
                                 if line == "::quit" {
+                                    if active_input.is_some() {
+                                        if let Some(ui) = chat_tui.as_mut() {
+                                            ui.set_working_detail(Some(
+                                                "Agent đang chạy — nhấn Esc để dừng trước khi thoát",
+                                            ));
+                                            ui.set_composer(&composer, cursor);
+                                            ui.draw()?;
+                                        }
+                                        continue;
+                                    }
                                     break 'chat;
                                 }
                                 render_chat_output(
@@ -725,6 +821,10 @@ pub async fn execute(
     if let Some(task) = active_task.take() {
         task.abort();
     }
+    if let Some(task) = cancel_task.take() {
+        task.abort();
+    }
+    drop(broker);
     drop(chat_tui);
     if let Some(session) = current {
         println!(
@@ -735,38 +835,6 @@ pub async fn execute(
         println!("Đã thoát.");
     }
     Ok(())
-}
-
-/// Own the alternate screen and restore the user's terminal on every exit path.
-/// Quản lý alternate screen và khôi phục terminal ở mọi nhánh thoát.
-struct TerminalUi {
-    alternate: bool,
-}
-
-impl TerminalUi {
-    /// Enter the fixed chat screen only for an interactive terminal.
-    /// Vào màn hình chat cố định chỉ khi terminal tương tác.
-    fn enter_if_interactive() -> Result<Self> {
-        let alternate = io::stdin().is_terminal() && io::stdout().is_terminal();
-        if alternate {
-            execute!(io::stdout(), EnterAlternateScreen, Show)?;
-            redraw_input("", "", 0)?;
-            execute!(io::stdout(), MoveTo(0, 0))?;
-        }
-        Ok(Self { alternate })
-    }
-}
-
-impl Drop for TerminalUi {
-    /// Restore the previous terminal screen and cursor.
-    /// Khôi phục màn hình terminal và con trỏ.
-    fn drop(&mut self) {
-        if self.alternate {
-            let _ = write!(io::stdout(), "\x1b[r");
-            let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), ResetColor, Show, LeaveAlternateScreen);
-        }
-    }
 }
 
 /// Find the newest open session across bounded pages, including after many closed sessions.
@@ -834,7 +902,12 @@ async fn open_session(
     }
     let name = agent_name(client, token, root, history.session.profile_id).await;
     if let Some(ui) = tui.as_deref_mut() {
-        ui.set_context(&name, &history.session.id);
+        let label = agent_label(client, token, root, history.session.profile_id).await;
+        ui.set_context(
+            &label,
+            &history.session.id,
+            history.session.title.as_deref(),
+        );
     }
     if !history.turns.is_empty() {
         if history.timeline_available {
@@ -966,8 +1039,8 @@ async fn dispatch_local_command(
         return Err(format!("Unknown command: {line}").into());
     };
     if let (Some(ui), Some(session)) = (tui.as_deref_mut(), current.as_ref()) {
-        let name = agent_name(client, token, root, session.profile_id).await;
-        ui.set_context(&name, &session.id);
+        let name = agent_label(client, token, root, session.profile_id).await;
+        ui.set_context(&name, &session.id, session.title.as_deref());
     }
     if let Some(ui) = tui {
         ui.push(format!("Local command completed: {line}"));
@@ -1361,6 +1434,36 @@ async fn agent_name(client: &Client, token: &str, root: &str, profile_id: u64) -
         })
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| format!("Profile #{profile_id}"))
+}
+
+/// Read display metadata without allowing it to change the selected agent or session.
+/// Đọc metadata hiển thị, không cho đổi agent hoặc session đã chọn.
+async fn agent_label(client: &Client, token: &str, root: &str, profile_id: u64) -> String {
+    let base = root.trim_end_matches("/chat/sessions");
+    let profile = request::<serde_json::Value, ()>(
+        client,
+        token,
+        Method::GET,
+        &format!("{base}/agents/{profile_id}"),
+        None,
+    )
+    .await
+    .ok();
+    let field = |key: &str, fallback: &str| {
+        safe_chat_text(
+            profile
+                .as_ref()
+                .and_then(|p| p[key].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback),
+        )
+    };
+    format!(
+        "{} - {} - {}",
+        field("name", &format!("Profile #{profile_id}")),
+        field("model", "unknown"),
+        field("effort", "default")
+    )
 }
 
 /// Render each exchange with a blank line between speakers and after the reply.
@@ -1774,7 +1877,7 @@ fn legacy_append_chat_output(text: &str, label: &str, value: &str, cursor: usize
 /// Mở toàn bộ transcript bằng pager native của terminal, không chạy qua shell.
 fn open_transcript_pager(ui: &mut tui::ChatTui, broker: &input_broker::InputBroker) -> Result<()> {
     let text = ui.pager_text();
-    broker.pause();
+    broker.pause()?;
 
     let result = (|| -> Result<()> {
         ui.suspend_for_pager()?;
@@ -2172,5 +2275,11 @@ fn user_entry(content: &str) -> String {
 /// Separate the reply from the preceding entry without displaying a role label.
 /// Tách phản hồi khỏi mục trước mà không hiển thị nhãn vai trò.
 fn agent_entry(content: &str) -> String {
-    format!("\n{}", safe_chat_text(content).trim_matches('\n'))
+    let content = safe_chat_text(content)
+        .trim_matches('\n')
+        .lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("\n{content}")
 }
