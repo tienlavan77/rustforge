@@ -337,6 +337,8 @@ async fn context_fake_provider_pair_and_zero_dispatch() {
 
 /// Exercise projection through real session persistence, MCP and loopback provider in an owned schema.
 /// Kiểm tra projection qua persistence session, MCP và provider loopback trong schema sở hữu riêng.
+/// Verify busy reconnect reads a scoped snapshot without changing transcript or dispatching providers.
+/// Kiểm tra reconnect đang bận đọc snapshot đúng scope, không đổi transcript hoặc gọi provider.
 #[tokio::test]
 #[ignore = "requires local MariaDB CREATE DATABASE; FORGERUST_CHAT_TEST_USE_CONTROL_PLANE=1"]
 async fn context_disposable_production_flow() {
@@ -406,7 +408,12 @@ async fn context_disposable_production_flow() {
     let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
         let captured = captured.clone();
         async move {
-            let wants_tool = body["input"].as_array().unwrap().iter().any(|item| item["content"] == "read missing file");
+            let wants_tool = body["input"].as_array().unwrap().iter().any(|item| {
+                item["content"].as_str().is_some_and(|content| {
+                    content == "read missing file"
+                        || content.ends_with("[Current user message]\nread missing file")
+                })
+            });
             let has_result = body["input"].as_array().unwrap().iter().any(|item| item["type"] == "function_call_output");
             captured.lock().unwrap().push(body);
             if wants_tool && !has_result {
@@ -443,6 +450,29 @@ async fn context_disposable_production_flow() {
             .await
             .unwrap();
         service.persist(&mut conn, &mut row, &turns).await.unwrap();
+        // Reconnect while another connection owns the advisory lock must remain read-only.
+        // Reconnect khi connection khác giữ advisory lock phải chỉ đọc.
+        let snapshot = service.history(7, project, &session.id).await.unwrap();
+        assert_eq!(snapshot.turns.len(), 51);
+        assert!(!snapshot.timeline_available);
+        assert!(service.history(8, project, &session.id).await.is_err());
+        assert!(service.history(7, project + 1, &session.id).await.is_err());
+        assert_eq!(
+            store::read(&files, project, &session.id).await.unwrap(),
+            original
+        );
+        assert!(bodies.lock().unwrap().is_empty());
+        let lock_owner: Option<u64> =
+            sqlx::query_scalar("SELECT CAST(IS_USED_LOCK(?) AS UNSIGNED)")
+                .bind(format!("fr-chat-{}", session.id))
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        let connection: u64 = sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(lock_owner, Some(connection));
         sqlx::query("SELECT RELEASE_LOCK(?)")
             .bind(format!("fr-chat-{}", session.id))
             .execute(&mut *conn)
@@ -469,7 +499,9 @@ async fn context_disposable_production_flow() {
             let input = all[0]["input"].as_array().unwrap();
             assert_eq!(input.len(), 11);
             assert!(input[1]["content"].as_str().unwrap().starts_with("47-"));
-            assert_eq!(input[10]["content"], "hello");
+            let current = input[10]["content"].as_str().unwrap();
+            assert!(current.starts_with("[Earlier conversation summary]\n"));
+            assert!(current.ends_with("[Current user message]\nhello"));
         }
         let history = service.history(7, project, &session.id).await.unwrap();
         assert_eq!(history.turns.len(), 52);

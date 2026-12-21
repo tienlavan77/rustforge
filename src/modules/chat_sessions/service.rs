@@ -15,13 +15,20 @@ use crate::{
     shared::error::AppError,
 };
 mod live;
+mod session_lock;
 mod timeline_store;
 mod tool_turn;
 
 use rand::RngCore;
-use sqlx::{MySql, MySqlConnection, MySqlPool, pool::PoolConnection};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::Mutex;
+use sqlx::{MySqlConnection, MySqlPool};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{Mutex, Notify};
 
 /// Session service shared by HTTP and CLI adapters.
 /// Service session dùng chung cho adapter HTTP và CLI.
@@ -32,11 +39,75 @@ pub struct ChatSessionService {
     live: live::LiveTurns,
     pub(super) event_signal: tokio::sync::watch::Sender<u64>,
     pub(super) stream_slots: Arc<tokio::sync::Semaphore>,
+    startup_recovery: StartupRecovery,
     /// Persistent MCP session per chat ID, retaining its overlay workspace across turns.
     /// MCP session bền vững theo chat ID, giữ overlay qua nhiều lượt.
     mcp_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<ChatMcp>>>>>,
     #[cfg(test)]
     test_endpoint: Option<std::net::SocketAddr>,
+}
+
+/// Gate normal requests until one startup recovery scan has finished.
+/// Cổng chặn request thường tới khi lượt quét recovery startup hoàn tất.
+#[derive(Clone)]
+struct StartupRecovery {
+    ready: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Default for StartupRecovery {
+    fn default() -> Self {
+        Self {
+            ready: Arc::new(AtomicBool::new(true)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl StartupRecovery {
+    /// Mark startup recovery as active before the HTTP listener accepts work.
+    /// Đánh dấu recovery startup đang chạy trước khi listener nhận request.
+    fn begin(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+
+    /// Mark startup recovery complete even when its task exits through cancellation.
+    /// Đánh dấu recovery hoàn tất kể cả khi task bị hủy giữa chừng.
+    fn finish(&self) {
+        self.ready.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Wait without missing a completion notification during the readiness transition.
+    /// Chờ mà không bỏ lỡ notification trong lúc chuyển trạng thái sẵn sàng.
+    async fn wait(&self) {
+        loop {
+            if self.ready.load(Ordering::Acquire) {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.ready.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Create a guard that releases request admission on every recovery exit path.
+    /// Tạo guard mở admission trên mọi nhánh thoát của recovery.
+    fn guard(&self) -> StartupRecoveryGuard {
+        StartupRecoveryGuard(self.clone())
+    }
+}
+
+struct StartupRecoveryGuard(StartupRecovery);
+
+impl Drop for StartupRecoveryGuard {
+    /// Release the startup gate when recovery finishes or is cancelled.
+    /// Mở cổng startup khi recovery hoàn tất hoặc bị hủy.
+    fn drop(&mut self) {
+        self.0.finish();
+    }
 }
 
 /// Generate six cryptographically random bytes encoded as twelve lowercase hex characters.
@@ -62,9 +133,10 @@ impl ChatSessionService {
     /// Scan open sessions once after startup; exact owner/project locks prevent duplicate runners.
     /// Quét session mở một lần sau startup; khóa owner/project ngăn runner trùng.
     pub async fn resume_pending_sessions(&self) {
+        let _recovery_guard = self.startup_recovery.guard();
         let mut after = String::new();
         loop {
-            let rows: Result<Vec<(String, u64, u64)>, _> = sqlx::query_as("SELECT CAST(id AS CHAR(12)),owner_user_id,project_id FROM chat_sessions WHERE status='open' AND deleting=0 AND last_sequence>0 AND id>? ORDER BY id LIMIT 50")
+            let rows: Result<Vec<(String, u64, u64)>, _> = sqlx::query_as("SELECT CAST(id AS CHAR(12)),owner_user_id,project_id FROM chat_sessions WHERE status='open' AND deleting=0 AND id>? AND (last_sequence>0 OR pending_sha256 IS NOT NULL OR timeline_pending_sha256 IS NOT NULL) ORDER BY id LIMIT 50")
                 .bind(&after).fetch_all(&self.pool).await;
             let rows = match rows {
                 Ok(rows) => rows,
@@ -78,13 +150,13 @@ impl ChatSessionService {
             }
             for (id, owner, project) in rows {
                 after = id.clone();
-                let Ok(mut conn) = self.lock(&id).await else {
-                    continue;
-                };
-                let Ok(mut row) = Self::row(&mut conn, owner, project, &id).await else {
-                    continue;
-                };
-                if let Err(error) = self.recover(&mut conn, &mut row).await {
+                let result = self
+                    .with_lock_raw(&id, "startup_recovery", None, async |conn| {
+                        let mut row = Self::row(conn, owner, project, &id).await?;
+                        self.recover(conn, &mut row).await
+                    })
+                    .await;
+                if let Err(error) = result {
                     tracing::warn!(target: "forgerust::chat", session_id=%id, project_id=project, error_code=%error.public_code(), "chat startup recovery failed");
                 }
             }
@@ -112,23 +184,23 @@ impl ChatSessionService {
         let mut last = after.to_owned();
         for id in ids.into_iter().take(20) {
             last = id.clone();
-            let work = async {
-                let mut conn = self.lock(&id).await?;
-                let row = Self::row(&mut conn, owner, project, &id).await?;
-                if row.pending_sha256.is_some() || row.deleting {
-                    return Err(AppError::Conflict("History publication pending".into()));
-                }
-                let bytes = store::read(&self.files, project, &id)
-                    .await
-                    .map_err(store::file_error)?;
-                let sha = store::hash(&bytes);
-                if row.file_sha256.as_deref() != Some(&sha) {
-                    return Err(AppError::Conflict("History checksum mismatch".into()));
-                }
-                let turns = store::decode(&bytes, row.last_sequence)?;
-                super::user_message_index::rebuild(&mut conn, &row, &sha, &turns).await
-            }
-            .await;
+            let work = self
+                .with_lock(&id, "history_rebuild", None, async |conn| {
+                    let row = Self::row(conn, owner, project, &id).await?;
+                    if row.pending_sha256.is_some() || row.deleting {
+                        return Err(AppError::Conflict("History publication pending".into()));
+                    }
+                    let bytes = store::read(&self.files, project, &id)
+                        .await
+                        .map_err(store::file_error)?;
+                    let sha = store::hash(&bytes);
+                    if row.file_sha256.as_deref() != Some(&sha) {
+                        return Err(AppError::Conflict("History checksum mismatch".into()));
+                    }
+                    let turns = store::decode(&bytes, row.last_sequence)?;
+                    super::user_message_index::rebuild(conn, &row, &sha, &turns).await
+                })
+                .await;
             match work {
                 Ok(()) => indexed += 1,
                 Err(error) => failures
@@ -156,30 +228,30 @@ impl ChatSessionService {
             }
             for (id, owner, project) in rows {
                 after = id.clone();
-                let work = async {
-                    let mut conn = self.lock(&id).await?;
-                    let row = Self::row(&mut conn, owner, project, &id).await?;
-                    if row.pending_sha256.is_some() || row.deleting {
-                        return Err(AppError::Conflict("History publication pending".into()));
-                    }
-                    let bytes = store::read(&self.files, project, &id)
+                let work = self
+                    .with_lock_raw(&id, "history_backfill", None, async |conn| {
+                        let row = Self::row(conn, owner, project, &id).await?;
+                        if row.pending_sha256.is_some() || row.deleting {
+                            return Err(AppError::Conflict("History publication pending".into()));
+                        }
+                        let bytes = store::read(&self.files, project, &id)
+                            .await
+                            .map_err(store::file_error)?;
+                        let sha = store::hash(&bytes);
+                        if row.file_sha256.as_deref() != Some(&sha) {
+                            return Err(AppError::Conflict("History checksum mismatch".into()));
+                        }
+                        let turns = store::decode(&bytes, row.last_sequence)?;
+                        super::user_message_index::publish(
+                            conn,
+                            &row,
+                            &sha,
+                            row.last_sequence,
+                            &turns,
+                        )
                         .await
-                        .map_err(store::file_error)?;
-                    let sha = store::hash(&bytes);
-                    if row.file_sha256.as_deref() != Some(&sha) {
-                        return Err(AppError::Conflict("History checksum mismatch".into()));
-                    }
-                    let turns = store::decode(&bytes, row.last_sequence)?;
-                    super::user_message_index::publish(
-                        &mut conn,
-                        &row,
-                        &sha,
-                        row.last_sequence,
-                        &turns,
-                    )
-                    .await
-                }
-                .await;
+                    })
+                    .await;
                 if let Err(error) = work {
                     tracing::warn!(session_id=%id,project_id=project,error_code=%error.public_code(),"History backfill requires reconciliation");
                 }
@@ -196,37 +268,17 @@ impl ChatSessionService {
             live: Default::default(),
             event_signal: tokio::sync::watch::channel(0).0,
             stream_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            startup_recovery: StartupRecovery::default(),
             mcp_sessions: Default::default(),
             #[cfg(test)]
             test_endpoint: None,
         }
     }
 
-    /// Hold a cross-process per-session advisory lock without a database transaction.
-    /// Giữ khóa advisory theo session xuyên process, không giữ transaction database.
-    async fn lock(&self, id: &str) -> Result<PoolConnection<MySql>, AppError> {
-        store::validate_id(id)?;
-        let mut conn = self.pool.acquire().await.map_err(db_error)?;
-        // Closing the connection on cancellation releases GET_LOCK even if the future is dropped.
-        // Đóng connection khi cancel giải phóng GET_LOCK kể cả future bị drop.
-        conn.close_on_drop();
-        let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?,0)")
-            .bind(format!("fr-chat-{id}"))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db_error)?;
-        if acquired != Some(1) {
-            tracing::warn!(
-                target = "forgerust::chat",
-                session_id = %id,
-                error_code = "SESSION_BUSY",
-                "chat session advisory lock is busy"
-            );
-            return Err(AppError::Conflict(
-                "Session is busy; wait for its current operation".into(),
-            ));
-        }
-        Ok(conn)
+    /// Block normal chat admission while the one-shot startup recovery runs.
+    /// Chặn admission chat thường khi recovery startup một lần đang chạy.
+    pub(crate) fn begin_startup_recovery(&self) {
+        self.startup_recovery.begin();
     }
 
     /// Load only the exact owner/project row and verify its generated file reference.
@@ -292,16 +344,26 @@ impl ChatSessionService {
         ChatTransport::from_profile(&profile)?;
         for _ in 0..8 {
             let id = new_id()?;
-            let mut conn = self.lock(&id).await?;
-            self.ensure_project_active(input.project_id).await?;
-            match repo::insert(&mut conn, &input, &id, &store::path(&id)?, profile.version).await {
-                Err(sqlx::Error::Database(error)) if error.is_unique_violation() => continue,
-                Err(error) => return Err(db_error(error)),
-                Ok(()) => {}
+            let created = self
+                .with_lock(&id, "create", None, async |conn| {
+                    self.ensure_project_active(input.project_id).await?;
+                    match repo::insert(conn, &input, &id, &store::path(&id)?, profile.version).await
+                    {
+                        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(db_error(error)),
+                        Ok(()) => {}
+                    }
+                    let mut row =
+                        Self::row(conn, input.owner_user_id, input.project_id, &id).await?;
+                    self.recover(conn, &mut row).await?;
+                    Ok(Some(row.into()))
+                })
+                .await?;
+            if let Some(session) = created {
+                return Ok(session);
             }
-            let mut row = Self::row(&mut conn, input.owner_user_id, input.project_id, &id).await?;
-            self.recover(&mut conn, &mut row).await?;
-            return Ok(row.into());
         }
         Err(AppError::Conflict(
             "Could not allocate a unique session ID".into(),
@@ -542,13 +604,63 @@ impl ChatSessionService {
         project: u64,
         id: &str,
     ) -> Result<SessionHistory, AppError> {
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        let turns = self.recover(&mut conn, &mut row).await?;
+        let result = self
+            .with_lock(id, "history", None, async |conn| {
+                let mut row = Self::row(conn, owner, project, id).await?;
+                let turns = self.recover(conn, &mut row).await?;
+                Ok(SessionHistory {
+                    session: row.into(),
+                    turns,
+                    timeline_available: true,
+                })
+            })
+            .await;
+        match result {
+            Err(AppError::Conflict(message)) if message.starts_with("Session is busy") => {
+                tracing::info!(target: "forgerust::chat", session_id=%id, project_id=project,
+                    "returning read-only history snapshot while session is busy");
+                self.history_snapshot(owner, project, id).await
+            }
+            result => result,
+        }
+    }
+
+    /// Read a checksum-pinned transcript without recovery or mutation while another turn owns the lock.
+    /// Đọc transcript ghim checksum không recovery hay mutation khi lượt khác đang giữ lock.
+    async fn history_snapshot(
+        &self,
+        owner: u64,
+        project: u64,
+        id: &str,
+    ) -> Result<SessionHistory, AppError> {
+        let mut conn = self.pool.acquire().await.map_err(db_error)?;
+        let row = Self::row(&mut conn, owner, project, id).await?;
+        if row.deleting {
+            return Err(AppError::Conflict("Session is being deleted".into()));
+        }
+        let bytes = store::read(&self.files, project, id)
+            .await
+            .map_err(store::file_error)?;
+        let actual = store::hash(&bytes);
+        let sequence = if row
+            .pending_sha256
+            .as_deref()
+            .zip(row.pending_sequence)
+            .is_some_and(|(expected, sequence)| expected == actual && sequence > 0)
+        {
+            row.pending_sequence.unwrap_or(row.last_sequence)
+        } else if row.file_sha256.as_deref() == Some(&actual) {
+            row.last_sequence
+        } else {
+            return Err(AppError::Conflict(
+                "Session file publication pending; retry history".into(),
+            ));
+        };
+        let turns = store::decode(&bytes, sequence)?;
         Ok(SessionHistory {
             session: row.into(),
             turns,
-            timeline_available: true,
+            timeline_available: false,
         })
     }
 
@@ -563,12 +675,14 @@ impl ChatSessionService {
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, AppError> {
         store::validate_id(id)?;
-        let mut conn = self.lock(id).await?;
-        let row = Self::row(&mut conn, owner, project, id).await?;
-        if row.status != "open" {
-            return Err(AppError::Conflict("Session is closed".into()));
-        }
-        drop(conn);
+        self.with_lock(id, "edit_tool", None, async |conn| {
+            let row = Self::row(conn, owner, project, id).await?;
+            if row.status != "open" {
+                return Err(AppError::Conflict("Session is closed".into()));
+            }
+            Ok(())
+        })
+        .await?;
         let existing = self.mcp_sessions.lock().await.get(id).cloned();
         let mcp = match existing {
             Some(value) => value,
@@ -595,9 +709,11 @@ impl ChatSessionService {
         id: &str,
     ) -> Result<serde_json::Value, AppError> {
         store::validate_id(id)?;
-        let mut conn = self.lock(id).await?;
-        let _row = Self::row(&mut conn, owner, project, id).await?;
-        drop(conn);
+        self.with_lock(id, "edit_review", None, async |conn| {
+            let _row = Self::row(conn, owner, project, id).await?;
+            Ok(())
+        })
+        .await?;
         let mcp = self
             .mcp_sessions
             .lock()
@@ -619,9 +735,11 @@ impl ChatSessionService {
         fingerprint: &str,
     ) -> Result<serde_json::Value, AppError> {
         store::validate_id(id)?;
-        let mut conn = self.lock(id).await?;
-        let _row = Self::row(&mut conn, owner, project, id).await?;
-        drop(conn);
+        self.with_lock(id, "edit_commit", None, async |conn| {
+            let _row = Self::row(conn, owner, project, id).await?;
+            Ok(())
+        })
+        .await?;
         let mcp = self
             .mcp_sessions
             .lock()
@@ -647,16 +765,16 @@ impl ChatSessionService {
         if !matches!(status, "open" | "closed") {
             return Err(AppError::BadRequest("Invalid session status".into()));
         }
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        self.recover(&mut conn, &mut row).await?;
-        repo::status(&mut conn, &row, status)
-            .await
-            .map_err(db_error)?;
-        if status == "closed" {
-            self.mcp_sessions.lock().await.remove(id);
-        }
-        Ok(())
+        self.with_lock(id, "set_status", None, async |conn| {
+            let mut row = Self::row(conn, owner, project, id).await?;
+            self.recover(conn, &mut row).await?;
+            repo::status(conn, &row, status).await.map_err(db_error)?;
+            if status == "closed" {
+                self.mcp_sessions.lock().await.remove(id);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Switch the active profile of one session without creating a session or changing history.
@@ -679,8 +797,8 @@ impl ChatSessionService {
             return Err(AppError::Conflict("Agent profile is disabled".into()));
         }
         ChatTransport::from_profile(&profile)?;
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
+        self.with_lock(id, "switch_profile", None, async |conn| {
+        let mut row = Self::row(conn, owner, project, id).await?;
         self.ensure_project_active(project).await?;
         if row.status != "open" {
             return Err(AppError::Conflict("Session is closed".into()));
@@ -690,58 +808,59 @@ impl ChatSessionService {
         row.profile_id = profile.id;
         row.profile_version = Some(profile.version);
         Ok(row.into())
+        }).await
     }
 
     /// Delete one session after recovery and checksum-verified FileService removal.
     /// Xóa session sau phục hồi và xóa qua FileService đã xác minh checksum.
     pub async fn delete(&self, owner: u64, project: u64, id: &str) -> Result<(), AppError> {
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        if !row.deleting {
-            self.recover(&mut conn, &mut row).await?;
-            repo::mark_deleting(&mut conn, &row)
-                .await
-                .map_err(db_error)?;
-        }
-        // Keep a durable tombstone and delete the transcript last, so retry cannot recreate it.
-        // Giữ tombstone bền vững, xóa transcript cuối để retry không tái tạo lịch sử.
-        let timeline_bytes = match timeline::read(&self.files, project, id).await {
-            Ok(bytes) => Some(bytes),
-            Err(FileServiceError::FileNotFound) => None,
-            Err(error) => return Err(store::file_error(error)),
-        };
-        if let Some(bytes) = timeline_bytes {
-            if row.timeline_sha256.as_deref() != Some(&store::hash(&bytes)) {
-                return Err(timeline::corrupt());
+        self.with_lock(id, "delete", None, async |conn| {
+            let mut row = Self::row(conn, owner, project, id).await?;
+            if !row.deleting {
+                self.recover(conn, &mut row).await?;
+                repo::mark_deleting(conn, &row).await.map_err(db_error)?;
             }
-            for event in timeline::decode(&bytes, id)? {
-                if let timeline::TimelinePayload::ToolResult {
-                    reference: Some(reference),
-                    ..
-                } = event.payload
-                {
-                    self.delete_saved_file(project, &reference.path, &reference.sha256)
-                        .await?;
+            // Keep a durable tombstone and delete the transcript last, so retry cannot recreate it.
+            // Giữ tombstone bền vững, xóa transcript cuối để retry không tái tạo lịch sử.
+            let timeline_bytes = match timeline::read(&self.files, project, id).await {
+                Ok(bytes) => Some(bytes),
+                Err(FileServiceError::FileNotFound) => None,
+                Err(error) => return Err(store::file_error(error)),
+            };
+            if let Some(bytes) = timeline_bytes {
+                if row.timeline_sha256.as_deref() != Some(&store::hash(&bytes)) {
+                    return Err(timeline::corrupt());
                 }
+                for event in timeline::decode(&bytes, id)? {
+                    if let timeline::TimelinePayload::ToolResult {
+                        reference: Some(reference),
+                        ..
+                    } = event.payload
+                    {
+                        self.delete_saved_file(project, &reference.path, &reference.sha256)
+                            .await?;
+                    }
+                }
+                self.delete_saved_file(
+                    project,
+                    &timeline::path(id)?,
+                    row.timeline_sha256
+                        .as_deref()
+                        .ok_or_else(timeline::corrupt)?,
+                )
+                .await?;
             }
             self.delete_saved_file(
                 project,
-                &timeline::path(id)?,
-                row.timeline_sha256
-                    .as_deref()
-                    .ok_or_else(timeline::corrupt)?,
+                &row.message_file,
+                row.file_sha256.as_deref().ok_or_else(timeline::corrupt)?,
             )
             .await?;
-        }
-        self.delete_saved_file(
-            project,
-            &row.message_file,
-            row.file_sha256.as_deref().ok_or_else(timeline::corrupt)?,
-        )
-        .await?;
-        repo::delete(&mut conn, &row).await.map_err(db_error)?;
-        self.mcp_sessions.lock().await.remove(id);
-        Ok(())
+            repo::delete(conn, &row).await.map_err(db_error)?;
+            self.mcp_sessions.lock().await.remove(id);
+            Ok(())
+        })
+        .await
     }
 
     /// Delete an exact saved snapshot, treating an already removed file as successful recovery.
@@ -768,164 +887,159 @@ impl ChatSessionService {
                 "Message must contain 1..65536 bytes".into(),
             ));
         }
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        self.ensure_project_active(project).await?;
-        let mut turns = self.recover(&mut conn, &mut row).await?;
-        if let Some(previous) = turns.iter().find(|t| t.request_id == input.request_id) {
-            if previous.owner.content != input.content {
+        self.with_lock(id, "message", Some(&input.request_id), async |conn| {
+            let mut row = Self::row(conn, owner, project, id).await?;
+            self.ensure_project_active(project).await?;
+            let mut turns = self.recover(conn, &mut row).await?;
+            if let Some(previous) = turns.iter().find(|t| t.request_id == input.request_id) {
+                if previous.owner.content != input.content {
+                    return Err(AppError::Conflict(
+                        "Request ID was used for different content".into(),
+                    ));
+                }
+                return Ok(previous.clone());
+            }
+            if row.status != "open" {
+                return Err(AppError::Conflict("Session is closed".into()));
+            }
+            if turns.len() >= store::MAX_TURNS {
+                return Err(AppError::BadRequest("Session turn limit reached".into()));
+            }
+            let profile = AgentProfileRepository::find_by_id(&self.pool, row.profile_id)
+                .await
+                .map_err(db_error)?
+                .ok_or(AppError::NotFound)?;
+            if !profile.enabled {
+                return Err(AppError::Conflict("Agent profile is disabled".into()));
+            }
+            if row.profile_version != Some(profile.version) {
                 return Err(AppError::Conflict(
-                    "Request ID was used for different content".into(),
+                    "Agent profile changed; reopen with a new session".into(),
                 ));
             }
-            return Ok(previous.clone());
-        }
-        if row.status != "open" {
-            return Err(AppError::Conflict("Session is closed".into()));
-        }
-        if turns.len() >= store::MAX_TURNS {
-            return Err(AppError::BadRequest("Session turn limit reached".into()));
-        }
-        let profile = AgentProfileRepository::find_by_id(&self.pool, row.profile_id)
-            .await
-            .map_err(db_error)?
-            .ok_or(AppError::NotFound)?;
-        if !profile.enabled {
-            return Err(AppError::Conflict("Agent profile is disabled".into()));
-        }
-        if row.profile_version != Some(profile.version) {
-            return Err(AppError::Conflict(
-                "Agent profile changed; reopen with a new session".into(),
-            ));
-        }
-        let transport = ChatTransport::from_profile(&profile)?;
-        #[cfg(test)]
-        let transport = match self.test_endpoint {
-            Some(address) => transport.test_endpoint(address),
-            None => transport,
-        };
-        let checkpoint =
-            super::checkpoint::load(&mut conn, row.owner_user_id, row.project_id, &row.id)
+            let transport = ChatTransport::from_profile(&profile)?;
+            #[cfg(test)]
+            let transport = match self.test_endpoint {
+                Some(address) => transport.test_endpoint(address),
+                None => transport,
+            };
+            let checkpoint =
+                super::checkpoint::load(conn, row.owner_user_id, row.project_id, &row.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|checkpoint| super::checkpoint::validate(checkpoint, &turns));
+            let request = provider_history(
+                &turns,
+                &input.content,
+                checkpoint.as_ref().map(|value| value.summary.as_str()),
+            )?;
+            if row.title.as_deref().is_none_or(str::is_empty) {
+                let title = input.content.lines().next().unwrap_or_default().trim();
+                let title: String = title.chars().take(160).collect();
+                if !title.is_empty() {
+                    repo::set_initial_title(conn, &row, &title)
+                        .await
+                        .map_err(db_error)?;
+                    row.title = Some(title);
+                }
+            }
+            let turn = ChatTurn {
+                usage: None,
+                schema_version: 1,
+                sequence: row.last_sequence + 1,
+                request_id: input.request_id.clone(),
+                owner: ChatTurnOwner {
+                    content: input.content,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                },
+                agent: None,
+                status: "pending".into(),
+                error_code: None,
+            };
+            turns.push(turn);
+            self.persist(conn, &mut row, &turns).await?;
+            let pending_request_id = turns.last().ok_or(AppError::NotFound)?.request_id.clone();
+            let pending_sequence = turns.last().ok_or(AppError::NotFound)?.sequence;
+            let events = self
+                .load_timeline(conn, &mut row)
+                .await?
+                .into_iter()
+                .filter(|event| event.turn_sequence == pending_sequence)
+                .collect();
+            let (_live, mut cancel) = self.begin_live(&row, &pending_request_id, events)?;
+            let turn_started = std::time::Instant::now();
+            let result = self
+                .tool_turn(
+                    conn,
+                    &mut row,
+                    &profile,
+                    &transport,
+                    &request.messages,
+                    &pending_request_id,
+                    &mut cancel,
+                    None,
+                )
+                .await;
+            // Keep the advisory lock through the final transcript/timeline publish.
+            // Giữ advisory lock tới khi publish transcript/timeline cuối cùng hoàn tất.
+            // Releasing here allowed a second request to recover the same pending turn while
+            // this request still held a stale row/checksum in memory.
+            // Nhả khóa tại đây cho phép request thứ hai recovery cùng lượt pending khi request
+            // hiện tại vẫn giữ row/checksum cũ trong memory.
+            let observed_usage = super::continuation::latest(&self.files, conn, &row)
                 .await
                 .ok()
                 .flatten()
-                .filter(|checkpoint| super::checkpoint::validate(checkpoint, &turns));
-        let request = provider_history(
-            &turns,
-            &input.content,
-            checkpoint.as_ref().map(|value| value.summary.as_str()),
-        )?;
-        if row.title.as_deref().is_none_or(str::is_empty) {
-            let title = input.content.lines().next().unwrap_or_default().trim();
-            let title: String = title.chars().take(160).collect();
-            if !title.is_empty() {
-                repo::set_initial_title(&mut conn, &row, &title)
-                    .await
-                    .map_err(db_error)?;
-                row.title = Some(title);
-            }
-        }
-        let turn = ChatTurn {
-            usage: None,
-            schema_version: 1,
-            sequence: row.last_sequence + 1,
-            request_id: input.request_id,
-            owner: ChatTurnOwner {
-                content: input.content,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            },
-            agent: None,
-            status: "pending".into(),
-            error_code: None,
-        };
-        turns.push(turn);
-        self.persist(&mut conn, &mut row, &turns).await?;
-        let pending_request_id = turns.last().ok_or(AppError::NotFound)?.request_id.clone();
-        let pending_sequence = turns.last().ok_or(AppError::NotFound)?.sequence;
-        let events = self
-            .load_timeline(&mut conn, &mut row)
-            .await?
-            .into_iter()
-            .filter(|event| event.turn_sequence == pending_sequence)
-            .collect();
-        let (_live, mut cancel) = self.begin_live(&row, &pending_request_id, events)?;
-        let turn_started = std::time::Instant::now();
-        let result = self
-            .tool_turn(
-                &mut conn,
-                &mut row,
-                &profile,
-                &transport,
-                &request.messages,
-                &pending_request_id,
-                &mut cancel,
-                None,
-            )
-            .await;
-        // Release the advisory lock explicitly before persisting the final turn state.
-        // Chủ động giải phóng advisory lock trước khi lưu trạng thái lượt cuối.
-        let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
-            .bind(format!("fr-chat-{id}"))
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_error)?;
-        tracing::debug!(
-            target = "forgerust::chat",
-            session_id = %id,
-            released = ?released,
-            "chat session advisory lock released"
-        );
-        let observed_usage = super::continuation::latest(&self.files, &mut conn, &row)
-            .await
-            .ok()
-            .flatten()
-            .filter(|e| e.request_id == pending_request_id)
-            .and_then(|e| e.usage);
-        let last = turns.last_mut().ok_or(AppError::NotFound)?;
-        last.usage = observed_usage;
-        if let Some(usage) = last.usage.as_mut() {
-            usage.turn_elapsed_ms = Some(turn_started.elapsed().as_millis() as u64);
-        }
-        if result.is_err() {
+                .filter(|e| e.request_id == pending_request_id)
+                .and_then(|e| e.usage);
+            let last = turns.last_mut().ok_or(AppError::NotFound)?;
+            last.usage = observed_usage;
             if let Some(usage) = last.usage.as_mut() {
-                usage.incomplete = true;
+                usage.turn_elapsed_ms = Some(turn_started.elapsed().as_millis() as u64);
             }
-        }
-        match result {
-            Ok((text, usage)) => {
-                last.usage = Some(usage.clone());
-                last.agent = Some(ChatTurnAgent {
-                    content: text,
-                    profile_id: profile.id,
-                    provider: profile.provider,
-                    model: profile.model,
-                    created_at: chrono::Utc::now().to_rfc3339(),
-                    usage: Some(usage),
-                });
-                last.status = "completed".into();
+            if result.is_err() {
+                if let Some(usage) = last.usage.as_mut() {
+                    usage.incomplete = true;
+                }
             }
-            Err(error) => {
-                last.status = "failed".into();
-                let code = if *cancel.borrow() {
-                    "CANCELLED".to_string()
-                } else {
-                    error.public_code()
-                };
-                tracing::warn!(
-                    target = "forgerust::chat",
-                    request_id = %pending_request_id,
-                    session_id = %row.id,
-                    profile_id = row.profile_id,
-                    project_id = row.project_id,
-                    error_code = %code,
-                    error = %error,
-                    "chat turn failed"
-                );
-                last.error_code = Some(code);
+            match result {
+                Ok((text, usage)) => {
+                    last.usage = Some(usage.clone());
+                    last.agent = Some(ChatTurnAgent {
+                        content: text,
+                        profile_id: profile.id,
+                        provider: profile.provider,
+                        model: profile.model,
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                        usage: Some(usage),
+                    });
+                    last.status = "completed".into();
+                }
+                Err(error) => {
+                    last.status = "failed".into();
+                    let code = if *cancel.borrow() {
+                        "CANCELLED".to_string()
+                    } else {
+                        error.public_code()
+                    };
+                    tracing::warn!(
+                        target = "forgerust::chat",
+                        request_id = %pending_request_id,
+                        session_id = %row.id,
+                        profile_id = row.profile_id,
+                        project_id = row.project_id,
+                        error_code = %code,
+                        error = %error,
+                        "chat turn failed"
+                    );
+                    last.error_code = Some(code);
+                }
             }
-        }
-        self.persist(&mut conn, &mut row, &turns).await?;
-        turns.pop().ok_or(AppError::NotFound)
+            self.persist(conn, &mut row, &turns).await?;
+            turns.pop().ok_or(AppError::NotFound)
+        })
+        .await
     }
 }
 

@@ -147,28 +147,30 @@ impl ChatSessionService {
             let bytes = serde_json::to_vec(&records).map_err(|_| timeline::corrupt())?;
             (records, store::hash(&bytes))
         } else {
-            let mut conn = self.lock(id).await?;
-            let mut row = Self::row(&mut conn, owner, project, id).await?;
-            let turns = self.recover(&mut conn, &mut row).await?;
-            let turn = turns
-                .iter()
-                .find(|t| t.request_id == request)
-                .ok_or(AppError::NotFound)?;
-            let mut records: Vec<super::super::timeline::TimelineEvent> = self
-                .load_timeline(&mut conn, &mut row)
-                .await?
-                .into_iter()
-                .filter(|e| {
-                    e.turn_sequence == turn.sequence
-                        && e.request_id.as_deref().is_none_or(|value| value == request)
-                })
-                .map(|mut e| {
-                    e.request_id = Some(request.into());
-                    e
-                })
-                .collect();
-            timeline::hydrate_messages(&mut records, &turns);
-            (records, row.timeline_sha256.ok_or_else(timeline::corrupt)?)
+            self.with_lock(id, "events_page", Some(request), async |conn| {
+                let mut row = Self::row(conn, owner, project, id).await?;
+                let turns = self.recover(conn, &mut row).await?;
+                let turn = turns
+                    .iter()
+                    .find(|t| t.request_id == request)
+                    .ok_or(AppError::NotFound)?;
+                let mut records: Vec<super::super::timeline::TimelineEvent> = self
+                    .load_timeline(conn, &mut row)
+                    .await?
+                    .into_iter()
+                    .filter(|e| {
+                        e.turn_sequence == turn.sequence
+                            && e.request_id.as_deref().is_none_or(|value| value == request)
+                    })
+                    .map(|mut e| {
+                        e.request_id = Some(request.into());
+                        e
+                    })
+                    .collect();
+                timeline::hydrate_messages(&mut records, &turns);
+                Ok((records, row.timeline_sha256.ok_or_else(timeline::corrupt)?))
+            })
+            .await?
         };
         let total = records.last().map_or(0, |e| e.session_sequence);
         if after > total || expected.is_some_and(|value| value != sha) {
@@ -203,19 +205,21 @@ impl ChatSessionService {
         limit: usize,
         expected: Option<&str>,
     ) -> Result<TimelinePage, AppError> {
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        let turns = self.recover(&mut conn, &mut row).await?;
-        let mut events = self.load_timeline(&mut conn, &mut row).await?;
-        timeline::hydrate_messages(&mut events, &turns);
-        timeline::page(
-            &events,
-            id,
-            row.timeline_sha256.ok_or_else(timeline::corrupt)?,
-            after,
-            limit,
-            expected,
-        )
+        self.with_lock(id, "timeline_page", None, async |conn| {
+            let mut row = Self::row(conn, owner, project, id).await?;
+            let turns = self.recover(conn, &mut row).await?;
+            let mut events = self.load_timeline(conn, &mut row).await?;
+            timeline::hydrate_messages(&mut events, &turns);
+            timeline::page(
+                &events,
+                id,
+                row.timeline_sha256.ok_or_else(timeline::corrupt)?,
+                after,
+                limit,
+                expected,
+            )
+        })
+        .await
     }
 
     /// Return already saved tool details by call ID after owner/project/checksum verification.
@@ -228,10 +232,11 @@ impl ChatSessionService {
         call: &str,
     ) -> Result<TimelineEvent, AppError> {
         store::validate_id(call)?;
-        let mut conn = self.lock(id).await?;
-        let mut row = Self::row(&mut conn, owner, project, id).await?;
-        self.recover(&mut conn, &mut row).await?;
-        let events = self.load_timeline(&mut conn, &mut row).await?;
+        self.with_lock(id, "tool_detail", None, async |conn| {
+        let mut row = Self::row(conn, owner, project, id).await?;
+        self.recover(conn, &mut row).await?;
+        let events = self.load_timeline(conn, &mut row).await?;
         events.into_iter().find(|event| matches!(&event.payload,TimelinePayload::ToolResult{tool_call_id,..} if tool_call_id==call)).ok_or(AppError::NotFound)
+        }).await
     }
 }

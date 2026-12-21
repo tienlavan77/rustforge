@@ -241,7 +241,10 @@ fn validate(event: &TimelineEvent, expected: u64, session: &str) -> Result<(), A
                 status.as_str(),
                 "pending" | "completed" | "failed" | "cancelled" | "unconfirmed"
             ) && error_code.as_ref().is_none_or(|code| {
-                code.len() <= 64 && code.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+                code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
             })
         }
     };
@@ -704,6 +707,42 @@ mod tests {
         let mut gap = events.clone();
         gap[1].session_sequence = 3;
         assert!(encode(&gap, session).is_err());
+    }
+
+    /// Accept numeric upstream HTTP codes produced during recovery.
+    /// Chấp nhận mã HTTP upstream có chữ số được tạo trong lúc recovery.
+    #[test]
+    fn turn_status_accepts_numeric_upstream_error_code() {
+        let session = "abcdefabcdef";
+        let events = vec![
+            event(
+                session,
+                1,
+                TimelinePayload::UserMessage {
+                    message: MessageRef {
+                        sequence: 1,
+                        role: "user".into(),
+                    },
+                    content: "request".into(),
+                },
+            ),
+            event(
+                session,
+                2,
+                TimelinePayload::TurnStatus {
+                    status: "failed".into(),
+                    error_code: Some("UPSTREAM_HTTP_502".into()),
+                },
+            ),
+        ];
+
+        assert!(encode(&events, session).is_ok());
+
+        let mut invalid = events;
+        if let TimelinePayload::TurnStatus { error_code, .. } = &mut invalid[1].payload {
+            *error_code = Some("upstream_http_502".into());
+        }
+        assert!(encode(&invalid, session).is_err());
     }
 
     /// Accept legacy inline message events and normalize them to message references.

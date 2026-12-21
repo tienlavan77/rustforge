@@ -238,3 +238,119 @@ The context/continuation targeted tests remain green from their separate runs, a
 ### Acceptance status
 
 Full regression is **FAILED/PARTIAL** locally. Phase 3/4 cannot be marked globally completed from this run. Remote CI and process-level crash/restart evidence remain outstanding; the unrelated fixture/environment failures above need separate remediation or explicit quarantine before a clean gate can be claimed.
+
+## Recovery validator và startup admission gate — 2026-12-21
+
+### Tóm tắt chẩn đoán
+
+Session có transcript pending sau disconnect được `recover()` chuyển thành `failed`. Khi
+`sync_timeline()` gọi `reconcile()`, mã lỗi từ `AppError::UpstreamHttp(502)` là
+`UPSTREAM_HTTP_502`. Validator `TimelinePayload::TurnStatus` trước đây chỉ nhận chữ hoa và
+`_`, nên từ chối chữ số `502` và biến lỗi recovery thành `TIMELINE_CONFLICT`.
+
+### Đã sửa
+
+- `src/modules/chat_sessions/timeline.rs`: mã `error_code` vẫn bị giới hạn 64 byte và chỉ
+  nhận ASCII uppercase, ASCII digit hoặc `_`; mã chữ thường vẫn bị từ chối. Thêm regression
+  test với `UPSTREAM_HTTP_502` và ca chữ thường không hợp lệ.
+- `src/modules/chat_sessions/service.rs`: thêm readiness gate một lần cho startup recovery.
+  Request bình thường chờ scan/recovery kết thúc; recovery dùng `lock_raw()` để không tự
+  chờ gate. Guard `Drop` luôn mở gate nếu task hoàn tất, bị hủy hoặc thoát sớm. Startup scan
+  tiếp tục bao gồm `last_sequence`, `pending_sha256` và `timeline_pending_sha256`; advisory
+  lock vẫn được giữ qua publish cuối của message/timeline.
+- `src/bootstrap/startup.rs`: đặt gate trước khi spawn recovery, sau khi listener đã bind.
+
+### Validation
+
+```text
+cargo test --lib turn_status_accepts_numeric_upstream_error_code -- --test-threads=1
+1 passed / 0 failed
+
+cargo test --lib startup_recovery_gate_blocks_until_finished -- --test-threads=1
+1 passed / 0 failed
+
+cargo test --lib modules::chat_sessions::service::tests::context_tests -- --test-threads=1
+8 passed / 0 failed / 1 ignored
+
+cargo fmt --all --check                 PASS
+cargo check --all-targets               PASS (warnings hiện hữu)
+cargo build --bins                      PASS (warnings hiện hữu)
+git diff --check                        PASS
+```
+
+### Trạng thái và giới hạn
+
+Lỗi validator gây `TIMELINE_CONFLICT` cho `UPSTREAM_HTTP_502` đã được khắc phục ở source và
+đã có test hồi quy. Readiness gate loại race request đầu tiên với startup recovery trong cùng
+process. Server đang chạy chưa được restart trong lượt này, vì vậy chưa có bằng chứng live sau
+restart cho session `4a875a06e2b4`; cần rebuild/restart thủ công rồi gửi lại request để xác nhận
+timeline cũ được đóng `failed` và request mới không còn nhận lỗi validator. Full regression,
+Remote CI và process-level crash evidence vẫn giữ trạng thái PARTIAL theo các phần trước.
+
+## Busy reconnect: read-only snapshot và bỏ reopen thừa — 2026-12-21
+
+### Trạng thái trước cập nhật
+
+Validator mã HTTP có số và startup gate đã có targeted evidence; toàn workstream vẫn PARTIAL.
+Các bản build trước chưa được cài vào `~/.local/bin`. Log ghi nhận contention ở
+`GET_LOCK(?,0)`; riêng log đó chưa định danh được mọi endpoint cạnh tranh nên không kết luận
+tất cả 409 là lock rò rỉ hoặc do login.
+
+### Thay đổi và evidence mới
+
+- CLI `open_session` bỏ `POST /reopen` cho session vốn đang open. Lệnh reopen tường minh còn nguyên.
+- `history` khi gặp SESSION_BUSY chuyển sang đọc snapshot qua FileService, xác minh owner/project,
+  checksum committed hoặc pending và sequence. Không recover, publish SQL, nhả lock của lượt khác
+  hay gọi provider. Khi dùng fallback, `timeline_available=false`: client hiển thị transcript,
+  không đọc timeline có thể đang publish. Thao tác ghi vẫn giữ nguyên lock guard.
+- Mở rộng fixture disposable hiện có: giữ advisory lock thật, gọi history từ connection khác,
+  kiểm tra 51 lượt, từ chối owner/project sai, byte transcript không đổi, zero provider dispatch
+  và `IS_USED_LOCK` vẫn khớp connection ban đầu. Các bước provider/tool tiếp theo vẫn chạy cùng flow.
+- Sửa fixture SQL cast ID lock về UNSIGNED; cập nhật assertion/body matching đã cũ để nhận summary
+  Phase 3 trước current user message. Lần đầu fail ở SQL type diagnostic, hai lần sau ở assertion
+  và matching message cũ; không tính những lần đó là PASS.
+
+```text
+FORGERUST_CHAT_TEST_USE_CONTROL_PLANE=1 cargo test --lib context_disposable_production_flow -- --ignored --test-threads=1
+1 passed / 0 failed / 0 ignored; 27.31s (sau compile)
+cargo fmt --all --check: PASS
+git diff --check: PASS
+cargo build --bins: PASS
+```
+
+Schema/root disposable được fixture dọn sau khi chạy. Không dùng schema nghiệp vụ để seed test.
+MCP code_search khả dụng nhưng code_read trả workspace_inactive; dùng source trực tiếp cho excerpt
+đã định vị. Không tuyên bố code_read/checksum MCP đã thành công.
+
+Đã cài CLI và server từ `target/debug` vào `~/.local/bin` bằng thay file atomic từng executable;
+không thay `.env`, không restart/kill server. Test-only changes cuối không yêu cầu build production lại.
+
+### Giới hạn
+
+PASS cho busy-history fallback qua production service và MariaDB disposable. Chưa phải PTY/API
+reconnect live hoặc tự attach SSE vào lượt đang chạy; fallback không hiển thị tool timeline của lượt đó.
+Request mutation mới vẫn có thể nhận SESSION_BUSY khi lượt khác đang giữ lock. Không bỏ checksum
+guard để che publication race. Cần server đang chạy nạp binary mới; chưa đóng toàn bộ recovery/N6.
+
+## CLI restart: startup deadline — 2026-12-21
+
+Report trước: busy-history có MariaDB disposable evidence; live reconnect/crash và toàn phase
+vẫn PARTIAL. Bổ sung này chỉ sửa lifecycle CLI, không thay session hoặc DB schema.
+
+CLI cũ chỉ chờ 50 lần x 100ms rồi kill child chưa bind listener. Log restart được báo dừng
+ở `ForgeRust configuration loaded`, chưa ghi MariaDB connected/bind; vì vậy không kết luận
+nguyên nhân chính xác khiến startup chậm. Read-only MariaDB TCP `SELECT 1` trong lúc kiểm tra PASS.
+
+`server::start` dùng deadline monotonic 60 giây thay cửa sổ khoảng 5 giây; vẫn kiểm tra child
+thoát sớm, PID sở hữu socket và TCP readiness. Khi quá hạn vẫn dọn child/PID và báo rõ thời gian,
+đường dẫn log. Không bỏ ownership guard để nhận nhầm process khác.
+
+Validation: `cargo test --test server_cli -- --test-threads=1`: **1 passed / 0 failed**,
+7.39s; fixture restart cố ý bind trễ 6s, viewer log sống qua restart/rotation, PID sai và port
+do process khác chiếm vẫn bị từ chối. `cargo fmt --all --check`, `git diff --check` và
+`cargo build --bin forgerust --bin forgerust-server`: PASS. Cài executable mới atomic vào
+`~/.local/bin`, không copy `.env`. Không chạy restart server thật trong lượt này.
+
+Trạng thái: PASS offline cho startup chậm; cần thử startup deployment thật để xác nhận.
+Nếu khởi tạo vẫn lỗi hoặc vượt 60s, phải điều tra log database/registry, không xem tăng deadline
+là bằng chứng database/registry đã được sửa.

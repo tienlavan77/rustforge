@@ -82,6 +82,7 @@ pub async fn run_server(
     // Resume only durably checkpointed turns; shutdown abort releases the session locks.
     // Chỉ resume lượt có checkpoint bền vững; abort khi shutdown giải phóng khóa session.
     let chat_service = app_state.chat_sessions.clone();
+    chat_service.begin_startup_recovery();
     let chat_recovery = tokio::spawn(async move { chat_service.resume_pending_sessions().await });
 
     // Run HTTP server.

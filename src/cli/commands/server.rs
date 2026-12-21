@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -253,6 +253,8 @@ fn owned_pid() -> Result<Option<u32>> {
 
 /// Start one detached server and persist its PID for later CLI lifecycle commands.
 /// Khởi động một server tách nền và lưu PID để CLI quản lý lifecycle sau đó.
+/// Allow database and registry initialization up to sixty seconds before rejecting startup.
+/// Chờ tối đa sáu mươi giây cho database và registry khởi tạo trước khi từ chối startup.
 fn start() -> Result<()> {
     if let Some(pid) = owned_pid()? {
         println!("Server already running: {pid}");
@@ -277,7 +279,9 @@ fn start() -> Result<()> {
     let pid = child.id();
     record_pid(pid)?;
     let mut ready = false;
-    for _ in 0..50 {
+    let startup_timeout = Duration::from_secs(60);
+    let deadline = Instant::now() + startup_timeout;
+    while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
             fs::remove_file(&path)?;
             return Err(
@@ -297,7 +301,8 @@ fn start() -> Result<()> {
         let _ = child.wait();
         fs::remove_file(path)?;
         return Err(format!(
-            "server {pid} did not own a ready listener at {address}; child stopped"
+            "server {pid} did not own a ready listener at {address} after {}s; child stopped; check .forgerust/log/forgerust-server.log for database/registry startup errors",
+            startup_timeout.as_secs()
         )
         .into());
     }

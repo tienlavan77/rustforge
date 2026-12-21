@@ -89,3 +89,20 @@ fn session_history_projection() {
     assert_eq!(history.messages[2].content, "continue");
     assert!(provider_history(&[], " ", None).is_err());
 }
+
+/// Hold normal admission until startup recovery explicitly publishes readiness.
+/// Giữ admission thường tới khi recovery startup công bố trạng thái sẵn sàng.
+#[tokio::test]
+async fn startup_recovery_gate_blocks_until_finished() {
+    let gate = StartupRecovery::default();
+    gate.begin();
+    let waiter = gate.clone();
+    let task = tokio::spawn(async move { waiter.wait().await });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    gate.finish();
+    tokio::time::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .expect("startup recovery gate did not open")
+        .expect("startup recovery waiter panicked");
+}

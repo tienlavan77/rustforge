@@ -825,7 +825,8 @@ async fn open_session(
     if history.session.status != "open" {
         return Err("Session đã đóng; dùng chat session reopen trước.".into());
     }
-    action(client, token, root, project, id, "reopen").await?;
+    // The history request already verified and opened this session path.
+    // Request history đã xác minh session đang mở; không lấy lock reopen lần hai.
     if let Some(ui) = tui.as_deref_mut() {
         ui.push(format!("Session: {id}"));
     } else {

@@ -101,11 +101,8 @@ impl ChatTransport {
                         })
                     })
                     .collect::<Vec<_>>();
-                // Provider-owned web search is billed and executed by Anthropic; it is not an MCP tool.
-                // Web search builtin do provider thực thi; không phải MCP tool của ForgeRust.
-                let mut anthropic_tools = anthropic_tools;
-                anthropic_tools
-                    .push(json!({"type":"web_search_20250305","name":"web_search","max_uses":5}));
+                // Keep the TUI on ForgeRust-owned tools while diagnosing provider search routing.
+                // Tạm chỉ gửi tool do ForgeRust sở hữu để cô lập lỗi routing web search provider.
                 transport
                     .chat_round(history, &Value::Array(anthropic_tools))
                     .await

@@ -51,6 +51,7 @@ def stop(*_):
     time.sleep(0.3)
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
+time.sleep(float(os.environ.get('FIXTURE_STARTUP_DELAY', '0')))
 with socket.socket() as server:
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(('127.0.0.1', int(os.environ['FIXTURE_PORT'])))
@@ -93,9 +94,14 @@ with socket.socket() as server:
             log.rename(log.with_suffix(".old"))
             log.write_text("ROTATED\n")
             buffer = await_text(viewer, selector, buffer, "ROTATED")
-            result = subprocess.run([binary, "restart"], cwd=root, env=env,
+            # Database/registry initialization may take longer than the old five-second window.
+            # Khởi tạo database/registry có thể lâu hơn cửa sổ năm giây cũ.
+            delayed_env = dict(env, FIXTURE_STARTUP_DELAY="6")
+            started = time.monotonic()
+            result = subprocess.run([binary, "restart"], cwd=root, env=delayed_env,
                                     capture_output=True, text=True, timeout=40)
             assert result.returncode == 0, result.stderr
+            assert time.monotonic() - started >= 6
             new_pid = int(pidfile.read_text().split()[0])
             assert new_pid != old_pid
             buffer = await_text(viewer, selector, buffer, f"START-{new_pid}")
