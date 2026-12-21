@@ -401,6 +401,12 @@ impl ChatSessionService {
             last.error_code = Some("UNCONFIRMED".into());
             let saved = super::continuation::latest(&self.files, conn, row).await;
             if let Ok(Some(saved)) = saved {
+                if saved.request_id == request {
+                    last.usage = saved.usage.clone();
+                    if let Some(usage) = last.usage.as_mut() {
+                        usage.incomplete = true;
+                    }
+                }
                 if let Ok(profile) =
                     AgentProfileRepository::find_by_id(&self.pool, row.profile_id).await
                 {
@@ -423,7 +429,7 @@ impl ChatSessionService {
                                 let result = if let Some(text) =
                                     saved.final_text.clone().filter(|s| !s.trim().is_empty())
                                 {
-                                    Ok(text)
+                                    Ok((text, saved.usage.clone().unwrap_or_default()))
                                 } else {
                                     let transport = ChatTransport::from_profile(&profile)?;
                                     #[cfg(test)]
@@ -451,13 +457,15 @@ impl ChatSessionService {
                                     ))
                                     .await
                                 };
-                                if let Ok(text) = result {
+                                if let Ok((text, usage)) = result {
+                                    last.usage = Some(usage.clone());
                                     last.agent = Some(ChatTurnAgent {
                                         content: text,
                                         profile_id: profile.id,
                                         provider: profile.provider,
                                         model: profile.model,
                                         created_at: chrono::Utc::now().to_rfc3339(),
+                                        usage: Some(usage),
                                     });
                                     last.status = "completed".into();
                                     last.error_code = None;
@@ -651,6 +659,39 @@ impl ChatSessionService {
         Ok(())
     }
 
+    /// Switch the active profile of one session without creating a session or changing history.
+    /// Đổi agent đang hoạt động của session, không tạo session và không đổi lịch sử.
+    pub async fn switch_profile(
+        &self,
+        owner: u64,
+        project: u64,
+        id: &str,
+        profile_id: u64,
+    ) -> Result<SessionInfo, AppError> {
+        if profile_id == 0 {
+            return Err(AppError::BadRequest("profile_id must be positive".into()));
+        }
+        let profile = AgentProfileRepository::find_by_id(&self.pool, profile_id)
+            .await
+            .map_err(db_error)?
+            .ok_or(AppError::NotFound)?;
+        if !profile.enabled {
+            return Err(AppError::Conflict("Agent profile is disabled".into()));
+        }
+        ChatTransport::from_profile(&profile)?;
+        let mut conn = self.lock(id).await?;
+        let mut row = Self::row(&mut conn, owner, project, id).await?;
+        self.ensure_project_active(project).await?;
+        if row.status != "open" {
+            return Err(AppError::Conflict("Session is closed".into()));
+        }
+        sqlx::query("UPDATE chat_sessions SET profile_id=?,profile_version=?,updated_at=CURRENT_TIMESTAMP(6) WHERE id=? AND owner_user_id=? AND project_id=?")
+            .bind(profile.id).bind(profile.version).bind(id).bind(owner).bind(project).execute(&mut *conn).await.map_err(db_error)?;
+        row.profile_id = profile.id;
+        row.profile_version = Some(profile.version);
+        Ok(row.into())
+    }
+
     /// Delete one session after recovery and checksum-verified FileService removal.
     /// Xóa session sau phục hồi và xóa qua FileService đã xác minh checksum.
     pub async fn delete(&self, owner: u64, project: u64, id: &str) -> Result<(), AppError> {
@@ -774,7 +815,18 @@ impl ChatSessionService {
             &input.content,
             checkpoint.as_ref().map(|value| value.summary.as_str()),
         )?;
+        if row.title.as_deref().is_none_or(str::is_empty) {
+            let title = input.content.lines().next().unwrap_or_default().trim();
+            let title: String = title.chars().take(160).collect();
+            if !title.is_empty() {
+                repo::set_initial_title(&mut conn, &row, &title)
+                    .await
+                    .map_err(db_error)?;
+                row.title = Some(title);
+            }
+        }
         let turn = ChatTurn {
+            usage: None,
             schema_version: 1,
             sequence: row.last_sequence + 1,
             request_id: input.request_id,
@@ -797,6 +849,7 @@ impl ChatSessionService {
             .filter(|event| event.turn_sequence == pending_sequence)
             .collect();
         let (_live, mut cancel) = self.begin_live(&row, &pending_request_id, events)?;
+        let turn_started = std::time::Instant::now();
         let result = self
             .tool_turn(
                 &mut conn,
@@ -822,15 +875,32 @@ impl ChatSessionService {
             released = ?released,
             "chat session advisory lock released"
         );
+        let observed_usage = super::continuation::latest(&self.files, &mut conn, &row)
+            .await
+            .ok()
+            .flatten()
+            .filter(|e| e.request_id == pending_request_id)
+            .and_then(|e| e.usage);
         let last = turns.last_mut().ok_or(AppError::NotFound)?;
+        last.usage = observed_usage;
+        if let Some(usage) = last.usage.as_mut() {
+            usage.turn_elapsed_ms = Some(turn_started.elapsed().as_millis() as u64);
+        }
+        if result.is_err() {
+            if let Some(usage) = last.usage.as_mut() {
+                usage.incomplete = true;
+            }
+        }
         match result {
-            Ok(text) => {
+            Ok((text, usage)) => {
+                last.usage = Some(usage.clone());
                 last.agent = Some(ChatTurnAgent {
                     content: text,
                     profile_id: profile.id,
                     provider: profile.provider,
                     model: profile.model,
                     created_at: chrono::Utc::now().to_rfc3339(),
+                    usage: Some(usage),
                 });
                 last.status = "completed".into();
             }

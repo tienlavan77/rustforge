@@ -43,6 +43,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(tool_detail),
         )
         .route("/api/admin/chat/sessions/{id}/messages", post(message))
+        .route("/api/admin/chat/sessions/{id}/agent", post(switch_agent))
         .route("/api/admin/chat/sessions/{id}/edits", post(edit_tool))
         .route(
             "/api/admin/chat/sessions/{id}/edits/review",
@@ -145,6 +146,29 @@ async fn message(
             .message(user.id, scope.project_id, &id, input)
             .await?,
     ))
+}
+
+/// Switch the active agent for an existing session under its owner/project lock.
+/// Đổi agent đang hoạt động cho session hiện tại dưới lock owner/project.
+async fn switch_agent(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(id): Path<String>,
+    Query(scope): Query<Scope>,
+    Json(input): Json<SwitchAgentRequest>,
+) -> Result<Json<SessionInfo>, AppError> {
+    Ok(Json(
+        state
+            .chat_sessions
+            .switch_profile(user.id, scope.project_id, &id, input.profile_id)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchAgentRequest {
+    profile_id: u64,
 }
 
 #[derive(Deserialize)]

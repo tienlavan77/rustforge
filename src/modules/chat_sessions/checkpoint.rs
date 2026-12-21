@@ -186,6 +186,7 @@ mod tests {
     fn checkpoint_is_bounded_and_stale_safe() {
         let turns = (1..=7)
             .map(|sequence| ChatTurn {
+                usage: None,
                 schema_version: 1,
                 sequence,
                 request_id: format!("{sequence:012x}"),
@@ -199,6 +200,7 @@ mod tests {
                     provider: "openai".into(),
                     model: "test".into(),
                     created_at: "now".into(),
+                    usage: None,
                 }),
                 status: "completed".into(),
                 error_code: None,

@@ -124,7 +124,13 @@ impl ChatSessionService {
         request_id: &str,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
         resume: Option<crate::modules::chat_sessions::continuation::Envelope>,
-    ) -> Result<String, AppError> {
+    ) -> Result<(String, crate::modules::chat_sessions::model::ChatUsage), AppError> {
+        let turn_started = std::time::Instant::now();
+        let mut total_usage = resume
+            .as_ref()
+            .and_then(|e| e.usage.clone())
+            .unwrap_or_default();
+        let previous_elapsed = total_usage.turn_elapsed_ms.unwrap_or(0);
         tracing::info!(
             target = "forgerust::chat",
             session_id = %row.id,
@@ -212,6 +218,7 @@ impl ChatSessionService {
                 conn,
                 row,
                 &crate::modules::chat_sessions::continuation::Envelope {
+                    usage: Some(total_usage.clone()),
                     schema_version: 1,
                     provider: profile.provider.clone(),
                     profile_version: row.profile_version,
@@ -244,7 +251,7 @@ impl ChatSessionService {
                 history_bytes = serde_json::to_vec(&history).map(|v| v.len()).unwrap_or(0),
                 "chat provider round starting"
             );
-            let response = tokio::select! {
+            let (response, round_usage) = tokio::select! {
                 biased;
                 _ = super::live::cancelled(cancel) =>
                     return Err(AppError::Conflict("Chat turn cancelled".into())),
@@ -254,9 +261,12 @@ impl ChatSessionService {
                     } else {
                         std::time::Duration::from_secs(5 * 60)
                     },
-                    transport.round(&history, &mcp.schema),
+                    transport.observed_round(&history, &mcp.schema, round),
                 ) => response.map_err(|_| AppError::GatewayTimeout)??,
             };
+            total_usage.absorb(round_usage);
+            total_usage.turn_elapsed_ms =
+                Some(previous_elapsed.saturating_add(turn_started.elapsed().as_millis() as u64));
             log_provider_response(&row.id, request_id, round, &response);
             let response_bytes = serde_json::to_vec(&response).map_err(|_| AppError::BadGateway)?;
             crate::modules::chat_sessions::continuation::append(
@@ -264,6 +274,7 @@ impl ChatSessionService {
                 conn,
                 row,
                 &crate::modules::chat_sessions::continuation::Envelope {
+                    usage: Some(total_usage.clone()),
                     schema_version: 1,
                     provider: profile.provider.clone(),
                     profile_version: row.profile_version,
@@ -477,6 +488,7 @@ impl ChatSessionService {
                             conn,
                             row,
                             &crate::modules::chat_sessions::continuation::Envelope {
+                                usage: Some(total_usage.clone()),
                                 schema_version: 1,
                                 provider: profile.provider.clone(),
                                 profile_version: row.profile_version,
@@ -524,6 +536,9 @@ impl ChatSessionService {
                 }
             }
             if !has_calls {
+                total_usage.turn_elapsed_ms = Some(
+                    previous_elapsed.saturating_add(turn_started.elapsed().as_millis() as u64),
+                );
                 if text.trim().is_empty() {
                     return Err(AppError::BadGateway);
                 }
@@ -538,11 +553,17 @@ impl ChatSessionService {
                     &completed_tool_calls,
                     workspace_open,
                     Some(text.clone()),
+                    &total_usage,
                 )
                 .await?;
-                return Ok(text);
+                total_usage.turn_elapsed_ms = Some(
+                    previous_elapsed.saturating_add(turn_started.elapsed().as_millis() as u64),
+                );
+                return Ok((text, total_usage));
             }
             chat_tools::append_results(&mut history, &results, anthropic)?;
+            total_usage.turn_elapsed_ms =
+                Some(previous_elapsed.saturating_add(turn_started.elapsed().as_millis() as u64));
             self.checkpoint(
                 conn,
                 row,
@@ -554,6 +575,7 @@ impl ChatSessionService {
                 &completed_tool_calls,
                 workspace_open,
                 None,
+                &total_usage,
             )
             .await?;
         }
@@ -573,6 +595,7 @@ impl ChatSessionService {
         completed: &[String],
         workspace_open: bool,
         final_text: Option<String>,
+        total_usage: &ChatUsage,
     ) -> Result<(), AppError> {
         use crate::modules::chat_sessions::continuation::{self, Envelope};
         continuation::append(
@@ -580,6 +603,7 @@ impl ChatSessionService {
             conn,
             row,
             &Envelope {
+                usage: Some(total_usage.clone()),
                 schema_version: 1,
                 provider: profile.provider.clone(),
                 profile_version: row.profile_version,

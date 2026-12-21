@@ -127,14 +127,22 @@ pub async fn execute(
             "::quit thoát; ::login đăng nhập lại; ::logout đăng xuất; ::retry gửi lại request chưa rõ kết quả."
         );
     }
+    let mut preferred_profile_id = None;
     let mut current = match selected {
         Some(id) => {
-            Some(open_session(&client, &token, &root, project, &id, chat_tui.as_mut()).await?)
+            let session =
+                open_session(&client, &token, &root, project, &id, chat_tui.as_mut()).await?;
+            preferred_profile_id = Some(session.profile_id);
+            Some(session)
         }
         None => match latest_open(&client, &token, &root, project).await? {
-            Some(item) => Some(
-                open_session(&client, &token, &root, project, &item.id, chat_tui.as_mut()).await?,
-            ),
+            Some(item) => {
+                let session =
+                    open_session(&client, &token, &root, project, &item.id, chat_tui.as_mut())
+                        .await?;
+                preferred_profile_id = Some(session.profile_id);
+                Some(session)
+            }
             None => None,
         },
     };
@@ -272,10 +280,17 @@ pub async fn execute(
                                 session.last_sequence = session.last_sequence.max(turn.sequence);
                             }
                             if let Some(agent) = turn.agent {
-                                let footer = format!(
-                                    "\n\n[time: {:.1}s | usage: unavailable]",
-                                    elapsed.as_secs_f64()
-                                );
+                                let footer = turn
+                                    .usage
+                                    .as_ref()
+                                    .or(agent.usage.as_ref())
+                                    .map(|u| format!("\n\n{}", u.footer()))
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "\n\n[time: {:.1}s | usage: unavailable]",
+                                            elapsed.as_secs_f64()
+                                        )
+                                    });
                                 if final_segment_emitted {
                                     if let Some(ui) = chat_tui.as_mut() {
                                         ui.append_last(footer);
@@ -288,10 +303,14 @@ pub async fn execute(
                                 }
                             } else {
                                 Some(format!(
-                                    "Lượt {}: {} ({})",
+                                    "Lượt {}: {} ({}){}",
                                     turn.sequence,
                                     turn.status,
-                                    turn.error_code.as_deref().unwrap_or("pending")
+                                    turn.error_code.as_deref().unwrap_or("pending"),
+                                    turn.usage
+                                        .as_ref()
+                                        .map(|u| format!("\n\n{}", u.footer()))
+                                        .unwrap_or_default()
                                 ))
                             }
                         }
@@ -454,6 +473,7 @@ pub async fn execute(
                                     &root,
                                     project,
                                     &mut current,
+                                    &mut preferred_profile_id,
                                     &line,
                                     &broker,
                                     chat_tui.as_mut(),
@@ -834,6 +854,9 @@ async fn open_session(
                     ui.push(user_entry(&turn.owner.content));
                     if let Some(agent) = &turn.agent {
                         ui.push(agent_entry(&agent.content));
+                        if let Some(usage) = turn.usage.as_ref().or(agent.usage.as_ref()) {
+                            ui.push(usage.footer());
+                        }
                     }
                 } else {
                     display_turn(turn, &name);
@@ -906,16 +929,38 @@ async fn dispatch_local_command(
     root: &str,
     project: u64,
     current: &mut Option<SessionInfo>,
+    preferred_profile_id: &mut Option<u64>,
     line: &str,
     broker: &input_broker::InputBroker,
     mut tui: Option<&mut tui::ChatTui>,
 ) -> Result<()> {
-    let output = if line.starts_with("::session") {
-        session_command(client, token, root, project, current, line, broker).await?
+    let output = if matches!(line.trim(), "::help" | "::help --help" | "::?") {
+        vec![interactive_help()]
+    } else if line.starts_with("::session") {
+        session_command(
+            client,
+            token,
+            root,
+            project,
+            current,
+            preferred_profile_id,
+            line,
+            broker,
+        )
+        .await?
     } else if line.starts_with("::edit") {
         edit_command(client, token, root, project, current, line).await?
     } else if line.starts_with("::agent") {
-        agent_command(client, token, root, project, current, line).await?
+        agent_command(
+            client,
+            token,
+            root,
+            project,
+            current,
+            preferred_profile_id,
+            line,
+        )
+        .await?
     } else {
         return Err(format!("Unknown command: {line}").into());
     };
@@ -936,6 +981,12 @@ async fn dispatch_local_command(
     Ok(())
 }
 
+/// Return the complete bounded help text for interactive chat commands.
+/// Trả hướng dẫn đầy đủ và bounded cho các lệnh chat interactive.
+fn interactive_help() -> String {
+    "Commands:\n  ::help | ::?\n  ::session --help\n  ::session new\n  ::session list\n  ::session use <session_id>\n  ::session delete <session_id>\n  ::agent --help\n  ::agent list\n  ::agent use <profile_id>\n  ::edit --help\n  ::edit begin|status|diff [path]|review|commit|discard\n  ::quit\n\nAgent và session độc lập: ::agent use đổi agent của session hiện tại; ::session new mới tạo session.".into()
+}
+
 /// Dispatch local edit lifecycle commands without forwarding them to the provider.
 /// Xử lý lệnh edit local mà không chuyển tới provider.
 async fn edit_command(
@@ -949,6 +1000,9 @@ async fn edit_command(
     let id = current.as_ref().ok_or("Chưa chọn session")?.id.clone();
     let words = line.split_whitespace().collect::<Vec<_>>();
     let (name, args) = match words.as_slice() {
+        ["::edit", "--help"] | ["::edit", "help"] => {
+            return Ok(vec!["Dùng: ::edit begin | ::edit status | ::edit diff [path] | ::edit review | ::edit commit | ::edit discard".into()]);
+        }
         ["::edit", "status"] => ("edit_status", serde_json::json!({})),
         ["::edit", "diff"] => ("edit_diff", serde_json::json!({})),
         ["::edit", "diff", path] => ("edit_diff", serde_json::json!({"path":path})),
@@ -1013,6 +1067,7 @@ async fn list_sessions(
 ) -> std::result::Result<Vec<String>, String> {
     let mut output = Vec::new();
     let mut page = 1u64;
+    let mut ordinal = 0usize;
     loop {
         let items: Vec<SessionInfo> = request::<_, ()>(
             client,
@@ -1024,13 +1079,14 @@ async fn list_sessions(
         .await
         .map_err(|error| error.to_string())?;
         for item in &items {
+            ordinal += 1;
             let mark = if current.is_some_and(|active| active.id == item.id) {
                 "*"
             } else {
                 " "
             };
             output.push(format!(
-                "{mark} {}  {}  profile={}  {}",
+                "{ordinal:>2}. {mark} {}  {}  profile={}  {}",
                 item.id,
                 item.status,
                 item.profile_id,
@@ -1048,6 +1104,52 @@ async fn list_sessions(
     Ok(output)
 }
 
+/// Resolve a session ID or its one-based number from the bounded session list.
+/// Phân giải session ID hoặc số thứ tự bắt đầu từ một trong danh sách bounded.
+async fn resolve_session_selector(
+    client: &Client,
+    token: &str,
+    root: &str,
+    project: u64,
+    selector: &str,
+) -> Result<String> {
+    if crate::modules::chat_sessions::validate_id(selector).is_ok() {
+        return Ok(selector.to_owned());
+    }
+    let ordinal: usize = selector
+        .parse()
+        .map_err(|_| "Session phải là số thứ tự hoặc 12 ký tự session ID".to_owned())?;
+    if ordinal == 0 {
+        return Err("Số thứ tự session bắt đầu từ 1".into());
+    }
+    let mut page = 1u64;
+    let mut seen = 0usize;
+    loop {
+        let items: Vec<SessionInfo> = request::<_, ()>(
+            client,
+            token,
+            Method::GET,
+            &format!("{root}?project_id={project}&page={page}"),
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let page_len = items.len();
+        for item in items {
+            seen += 1;
+            if seen == ordinal {
+                return Ok(item.id);
+            }
+        }
+        if seen >= ordinal || page_len < 50 {
+            return Err(format!("Không tìm thấy session số {ordinal}").into());
+        }
+        page = page
+            .checked_add(1)
+            .ok_or("Session page overflow".to_owned())?;
+    }
+}
+
 /// Apply terminal lifecycle commands without forwarding command text to the provider.
 /// Xử lý lệnh lifecycle terminal và không chuyển text lệnh tới provider.
 async fn session_command(
@@ -1056,20 +1158,23 @@ async fn session_command(
     root: &str,
     project: u64,
     current: &mut Option<SessionInfo>,
+    preferred_profile_id: &mut Option<u64>,
     line: &str,
     _broker: &input_broker::InputBroker,
 ) -> Result<Vec<String>> {
     let mut output = Vec::new();
     let words = line.split_whitespace().collect::<Vec<_>>();
     match words.as_slice() {
+        ["::session", "--help"] | ["::session", "help"] => output.push("Dùng: ::session new | ::session list | ::session use <session_id> | ::session delete <session_id>".into()),
         ["::session", "new"] => {
             let item = create_session(
                 client,
                 token,
                 root,
                 project,
-                match current.as_ref() {
-                    Some(item) => item.profile_id,
+                match preferred_profile_id.or_else(|| current.as_ref().map(|item| item.profile_id))
+                {
+                    Some(profile_id) => profile_id,
                     None => {
                         return Err("Chưa có session; gửi tin nhắn đầu tiên để chọn profile".into());
                     }
@@ -1077,13 +1182,15 @@ async fn session_command(
             )
             .await?;
             *current = Some(item);
+            *preferred_profile_id = current.as_ref().map(|item| item.profile_id);
         }
-        ["::session", "use", id] => {
-            let item = open_session(client, token, root, project, id, None).await?;
+        ["::session", "use", selector] => {
+            let id = resolve_session_selector(client, token, root, project, selector).await?;
+            let item = open_session(client, token, root, project, &id, None).await?;
             *current = Some(item);
         }
-        ["::session", "delete", id] => {
-            crate::modules::chat_sessions::validate_id(id)?;
+        ["::session", "delete", selector] => {
+            let id = resolve_session_selector(client, token, root, project, selector).await?;
             let response = super::auth::authorized_send(
                 client.delete(format!("{root}/{id}?project_id={project}")),
                 token,
@@ -1093,7 +1200,7 @@ async fn session_command(
                 return Err(format!("Session delete failed: HTTP {}", response.status()).into());
             }
             output.push(format!("Đã xóa session và lịch sử: {id}"));
-            if current.as_ref().is_some_and(|item| item.id == *id) {
+            if current.as_ref().is_some_and(|item| item.id == id) {
                 *current = None;
                 output.push(
                     "Chưa chọn session. Dùng ::session use <id>, ::session new hoặc gửi tin nhắn mới."
@@ -1109,14 +1216,15 @@ async fn session_command(
     Ok(output)
 }
 
-/// Handle agent selection through authenticated profile APIs without altering old sessions.
-/// Chọn agent qua API profile xác thực, không đổi session cũ.
+/// Switch the active agent for the current session, or set the default for the next new session.
+/// Đổi agent của session hiện tại, hoặc đặt mặc định cho session mới kế tiếp.
 async fn agent_command(
     client: &Client,
     token: &str,
     root: &str,
-    project: u64,
+    _project: u64,
     current: &mut Option<SessionInfo>,
+    preferred_profile_id: &mut Option<u64>,
     line: &str,
 ) -> Result<Vec<String>> {
     let mut output = Vec::new();
@@ -1136,6 +1244,7 @@ async fn agent_command(
     let base = root.trim_end_matches("/chat/sessions");
     let words: Vec<_> = line.split_whitespace().collect();
     match words.as_slice() {
+        ["::agent", "--help"] | ["::agent", "help"] => output.push("Dùng: ::agent list | ::agent use <profile_id>. Agent use đổi agent của session hiện tại; nếu chưa có session thì áp dụng cho session mới.".into()),
         ["::agent"] | ["::agent", "list"] => {
             let mut page = 1u64;
             let mut received = 0u64;
@@ -1197,12 +1306,28 @@ async fn agent_command(
             if profile.id != id || !profile.enabled {
                 return Err("Agent không khả dụng hoặc đang disabled".into());
             }
-            let session = create_session(client, token, root, project, id).await?;
-            *current = Some(session);
-            output.push(format!(
-                "Đã chọn agent: {} (#{id}). Session mới; session cũ được giữ.",
-                safe_chat_text(&profile.name)
-            ));
+            if let Some(session) = current.as_mut() {
+                let updated: SessionInfo = request(
+                    client,
+                    token,
+                    Method::POST,
+                    &format!("{root}/{}/agent?project_id={_project}", session.id),
+                    Some(&serde_json::json!({"profile_id": id})),
+                )
+                .await?;
+                *session = updated;
+                *preferred_profile_id = Some(id);
+                output.push(format!(
+                    "Đã chuyển session hiện tại sang agent: {} (#{id}).",
+                    safe_chat_text(&profile.name)
+                ));
+            } else {
+                *preferred_profile_id = Some(id);
+                output.push(format!(
+                    "Đã chọn agent: {} (#{id}) cho session mới.",
+                    safe_chat_text(&profile.name)
+                ));
+            }
         }
         _ => output.push("Dùng: ::agent list | ::agent use <profile_id>".to_owned()),
     }
@@ -1243,6 +1368,9 @@ fn display_turn(turn: &ChatTurn, _name: &str) {
     output::print(&format!("> {}\n", turn.owner.content));
     if let Some(agent) = &turn.agent {
         output::print(&agent.content);
+        if let Some(usage) = turn.usage.as_ref().or(agent.usage.as_ref()) {
+            output::print(&format!("\n\n{}", usage.footer()));
+        }
     } else {
         println!(
             "Lượt {}: {} ({})",
@@ -1973,6 +2101,28 @@ async fn display_timeline(
                             "\nLượt lỗi: {}",
                             safe_chat_text(error_code.as_deref().unwrap_or("FAILED"))
                         ));
+                        if let Some(usage) = history
+                            .turns
+                            .iter()
+                            .find(|t| t.sequence == event.turn_sequence)
+                            .and_then(|t| t.usage.as_ref())
+                        {
+                            grouped_response.push_str(&format!("\n\n{}", usage.footer()));
+                        }
+                    }
+                    TimelinePayload::TurnStatus { status, .. } if status == "completed" => {
+                        if let Some(usage) = history
+                            .turns
+                            .iter()
+                            .find(|t| t.sequence == event.turn_sequence)
+                            .and_then(|t| {
+                                t.usage
+                                    .as_ref()
+                                    .or_else(|| t.agent.as_ref().and_then(|a| a.usage.as_ref()))
+                            })
+                        {
+                            grouped_response.push_str(&format!("\n\n{}", usage.footer()));
+                        }
                     }
                     _ => {}
                 }

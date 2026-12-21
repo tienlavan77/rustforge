@@ -31,6 +31,15 @@ fn profile(endpoint: &str) -> AgentProfileRecord {
     }
 }
 
+/// Construct a synthetic Anthropic profile for loopback Messages transport tests.
+/// Tạo profile Anthropic tổng hợp cho kiểm thử transport Messages loopback.
+fn anthropic_profile(endpoint: &str) -> AgentProfileRecord {
+    let mut value = profile(endpoint);
+    value.provider = "anthropic".into();
+    value.gateway = format!("{endpoint}/v1/messages");
+    value
+}
+
 /// Verify endpoint-selected protocols independently from provider/model display names.
 /// Kiểm tra giao thức chọn theo endpoint độc lập tên hiển thị provider/model.
 #[test]
@@ -163,4 +172,86 @@ async fn chat_openai_http_contract() {
         server.abort();
         let _ = server.await;
     }
+}
+
+/// Extract exact OpenAI Responses usage through the production round transport.
+/// Trích đúng usage OpenAI Responses qua transport round production.
+#[tokio::test]
+async fn observed_round_extracts_openai_usage() {
+    let app = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            axum::Json(json!({
+                "object": "response",
+                "status": "completed",
+                "id": "resp_fixture",
+                "usage": {
+                    "input_tokens": 41,
+                    "output_tokens": 9,
+                    "input_tokens_details": {"cached_tokens": 17}
+                },
+                "output": []
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = ChatTransport::from_profile(&profile("https://gateway.invalid/v1/responses"))
+        .unwrap()
+        .test_endpoint(address);
+    let (_, usage) = transport
+        .observed_round(&json!([]), &json!([]), 4)
+        .await
+        .unwrap();
+    assert_eq!(usage.input_tokens, Some(41));
+    assert_eq!(usage.output_tokens, Some(9));
+    assert_eq!(usage.cache_read_tokens, Some(17));
+    assert_eq!(usage.cache_write_tokens, None);
+    assert_eq!(usage.rounds, 1);
+    assert_eq!(usage.round_usage[0].round, 4);
+    server.abort();
+    let _ = server.await;
+}
+
+/// Extract Anthropic's separate cache read/write counters through Messages transport.
+/// Trích các bộ đếm cache read/write tách riêng của Anthropic qua transport Messages.
+#[tokio::test]
+async fn observed_round_extracts_anthropic_usage() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            axum::Json(json!({
+                "id": "msg_fixture",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 13,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 29,
+                    "cache_creation_input_tokens": 7
+                }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = ChatTransport::from_profile(&anthropic_profile("https://gateway.invalid"))
+        .unwrap()
+        .test_endpoint(address);
+    let (_, usage) = transport
+        .observed_round(&json!([]), &json!([]), 2)
+        .await
+        .unwrap();
+    assert_eq!(usage.input_tokens, Some(49));
+    assert_eq!(usage.output_tokens, Some(5));
+    assert_eq!(usage.cache_read_tokens, Some(29));
+    assert_eq!(usage.cache_write_tokens, Some(7));
+    assert_eq!(usage.rounds, 1);
+    assert_eq!(usage.round_usage[0].round, 2);
+    server.abort();
+    let _ = server.await;
 }

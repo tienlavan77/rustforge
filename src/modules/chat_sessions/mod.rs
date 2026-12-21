@@ -12,6 +12,7 @@ pub mod model;
 mod repository;
 pub mod service;
 pub mod timeline;
+pub mod usage;
 pub(crate) mod user_message_index;
 
 pub use message_store::validate_id;

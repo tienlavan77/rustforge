@@ -15,6 +15,8 @@ const MAX_ENVELOPE: usize = 16 * 1024 * 1024;
 /// Trạng thái bền vững của request, không giữ credential hay raw body không giới hạn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Envelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<super::model::ChatUsage>,
     pub schema_version: u8,
     pub provider: String,
     pub request_id: String,
@@ -266,6 +268,7 @@ mod tests {
             ),
         ] {
             let mut saved = Envelope {
+                usage: None,
                 schema_version: 1,
                 provider: provider.into(),
                 request_id: "abcdefabcdef".into(),
@@ -319,6 +322,7 @@ mod tests {
     #[test]
     fn envelope_has_provider_and_round_state() {
         let value = serde_json::to_value(Envelope {
+            usage: None,
             schema_version: 1,
             provider: "openai".into(),
             request_id: "abcdefabcdef".into(),
@@ -350,6 +354,7 @@ mod tests {
             {"type":"function_call_output","call_id":"call1","output":"ok"}
         ]);
         let mut saved = Envelope {
+            usage: None,
             schema_version: 1,
             provider: "openai".into(),
             request_id: "abcdefabcdef".into(),

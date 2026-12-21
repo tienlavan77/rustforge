@@ -793,6 +793,7 @@ mod tests {
     fn legacy_projection_is_idempotent() {
         let session = "abcdefabcdef";
         let turn = ChatTurn {
+            usage: None,
             schema_version: 1,
             sequence: 1,
             request_id: "0123456789ab".into(),
@@ -806,6 +807,7 @@ mod tests {
                 provider: "openai".into(),
                 model: "fixture".into(),
                 created_at: "now".into(),
+                usage: None,
             }),
             status: "completed".into(),
             error_code: None,

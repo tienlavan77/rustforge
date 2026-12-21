@@ -131,6 +131,23 @@ pub(super) async fn status(
     Ok(())
 }
 
+/// Set the first user message as the session title without changing an existing title.
+/// Đặt message user đầu tiên làm tiêu đề nếu session chưa có title.
+pub(super) async fn set_initial_title(
+    conn: &mut MySqlConnection,
+    row: &ChatSession,
+    title: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE chat_sessions SET title=? WHERE id=? AND owner_user_id=? AND project_id=? AND (title IS NULL OR title='')")
+        .bind(title)
+        .bind(&row.id)
+        .bind(row.owner_user_id)
+        .bind(row.project_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Persist the next timeline snapshot intent under the existing session lock.
 /// Lưu intent snapshot timeline kế tiếp dưới khóa session hiện có.
 pub(super) async fn timeline_intent(

@@ -69,6 +69,8 @@ pub struct ChatTurn {
     pub request_id: String,
     pub owner: ChatTurnOwner,
     pub agent: Option<ChatTurnAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ChatUsage>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -93,6 +95,32 @@ pub struct ChatTurnAgent {
     pub provider: String,
     pub model: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ChatUsage>,
+}
+
+/// Normalized provider usage and ForgeRust timing for one completed turn.
+/// Usage provider chuẩn hóa và timing ForgeRust của một lượt hoàn tất.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChatUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub rounds: u64,
+    #[serde(default)]
+    pub round_usage: Vec<super::usage::ChatRoundUsage>,
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// Owner identity is supplied by the authenticated handler, never the DTO.

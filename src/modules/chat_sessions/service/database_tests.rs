@@ -214,6 +214,7 @@ async fn session_database_flow() {
         let mut checkpoint_turns = Vec::new();
         for sequence in 1..=7 {
             checkpoint_turns.push(ChatTurn {
+                usage: None,
                 schema_version: 1,
                 sequence,
                 request_id: format!("{sequence:012x}"),
@@ -227,6 +228,7 @@ async fn session_database_flow() {
                     provider: "openai".into(),
                     model: "fixture-model".into(),
                     created_at: "now".into(),
+                    usage: None,
                 }),
                 status: "completed".into(),
                 error_code: None,
@@ -421,6 +423,7 @@ async fn session_database_flow() {
             .unwrap();
         let mut turns = service.recover(&mut locked, &mut row).await.unwrap();
         let pending = ChatTurn {
+            usage: None,
             schema_version: 1,
             sequence: 2,
             request_id: new_id().unwrap(),
@@ -504,6 +507,7 @@ async fn session_database_flow() {
             .unwrap();
         let resumed_request = new_id().unwrap();
         let pending = ChatTurn {
+            usage: None,
             schema_version: 1,
             sequence: 1,
             request_id: resumed_request.clone(),

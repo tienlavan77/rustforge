@@ -142,11 +142,14 @@ async fn history_tools_database_provider_flow() {
         let capture=capture.clone();
         async move {
             capture.lock().unwrap().push(body.clone());
+            if body["input"].as_array().unwrap().iter().any(|v|v["content"]=="usagefail") {
+                return Json(json!({"object":"response","status":"completed","usage":{"input_tokens":9,"output_tokens":2},"output":[{"type":"unexpected_fixture"}]}));
+            }
             if body["input"].as_array().unwrap().iter().any(|v|v["type"]=="function_call_output"){
-                Json(json!({"object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"history fixture reply"}]}]}))
+                Json(json!({"object":"response","status":"completed","usage":{"input_tokens":200,"output_tokens":20,"input_tokens_details":{"cached_tokens":100}},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"history fixture reply"}]}]}))
             }else{
                 for name in ["session_search","session_read"]{assert!(body["tools"].as_array().unwrap().iter().any(|t|t["name"]==name),"{body}");}
-                Json(json!({"object":"response","status":"completed","output":[
+                Json(json!({"object":"response","status":"completed","usage":{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":50}},"output":[
                     {"type":"function_call","call_id":"history-search","name":"session_search","arguments":"{\"query\":\"fixturemarker\",\"match_mode\":\"substring\"}"},
                     {"type":"function_call","call_id":"history-read","name":"session_read","arguments":"{\"view\":\"conversation\"}"}
                 ]}))
@@ -166,6 +169,8 @@ async fn history_tools_database_provider_flow() {
         let input=MessageRequest{content:"fixturemarker tiếng Việt 100%_literal".into(),request_id:"111111111111".into()};
         let turn=tokio::time::timeout(std::time::Duration::from_secs(30),service.message(owner,project,&a.id,input)).await.unwrap().unwrap();
         assert_eq!(turn.status,"completed","{turn:?}");
+        let metrics=turn.usage.as_ref().unwrap();assert_eq!(metrics.input_tokens,Some(300));assert_eq!(metrics.output_tokens,Some(30));assert_eq!(metrics.cache_read_tokens,Some(150));assert_eq!(metrics.cache_write_tokens,None);assert_eq!(metrics.rounds,2);assert!(metrics.turn_elapsed_ms>=metrics.provider_latency_ms);
+
         let bodies=outputs.lock().unwrap().clone();
         let result_body=bodies.last().unwrap();
         let tool_outputs:Vec<Value>=result_body["input"].as_array().unwrap().iter().filter(|v|v["type"]=="function_call_output").map(|v|serde_json::from_str(v["output"].as_str().unwrap()).unwrap()).collect();
@@ -212,7 +217,8 @@ async fn history_tools_database_provider_flow() {
         unlocked(&f.state.db,&a.id).await;
         let mut conn=service.lock(&a.id).await.unwrap();let row=ChatSessionService::row(&mut conn,owner,project,&a.id).await.unwrap();
         let mut turns=store::decode(&original,row.last_sequence).unwrap();
-        turns.push(ChatTurn{schema_version:1,sequence:2,request_id:"222222222222".into(),owner:ChatTurnOwner{content:"crash publication fixture".into(),created_at:chrono::Utc::now().to_rfc3339()},agent:None,status:"failed".into(),error_code:Some("UNCONFIRMED".into())});
+        turns.push(ChatTurn{
+usage: None,schema_version:1,sequence:2,request_id:"222222222222".into(),owner:ChatTurnOwner{content:"crash publication fixture".into(),created_at:chrono::Utc::now().to_rfc3339()},agent:None,status:"failed".into(),error_code:Some("UNCONFIRMED".into())});
         let bytes=store::encode(&turns).unwrap();let sha=store::hash(&bytes);
         repo::intent(&mut conn,&row,&sha,2).await.unwrap();store::write(files,project,&a.id,&bytes,row.file_sha256.as_deref()).await.unwrap();drop(conn);
         let stale=history_reader::call(&f.state.db,files,&context,"session_search",&json!({"query":"crash","match_mode":"substring"})).await.unwrap();assert_eq!(stale["index_incomplete"],true);
@@ -230,7 +236,8 @@ async fn history_tools_database_provider_flow() {
         // Record lớn hơn response budget vẫn đọc đầy đủ bằng fragments.
         unlocked(&f.state.db,&b.id).await;
         let mut conn=service.lock(&b.id).await.unwrap();let mut row=ChatSessionService::row(&mut conn,owner,project,&b.id).await.unwrap();
-        let large=ChatTurn{schema_version:1,sequence:1,request_id:"333333333333".into(),owner:ChatTurnOwner{content:"đ".repeat(16000),created_at:chrono::Utc::now().to_rfc3339()},agent:None,status:"failed".into(),error_code:Some("FIXTURE".into())};
+        let large=ChatTurn{
+usage: None,schema_version:1,sequence:1,request_id:"333333333333".into(),owner:ChatTurnOwner{content:"đ".repeat(16000),created_at:chrono::Utc::now().to_rfc3339()},agent:None,status:"failed".into(),error_code:Some("FIXTURE".into())};
         service.persist(&mut conn,&mut row,&[large.clone()]).await.unwrap();drop(conn);
         let mut request=json!({"view":"conversation","limit":1});let mut text=String::new();
         loop {
@@ -240,6 +247,12 @@ async fn history_tools_database_provider_flow() {
             if part["next_cursor"].is_null(){break;}request["cursor"]=part["next_cursor"].clone();
         }
         let decoded:ChatTurn=serde_json::from_str(&text).unwrap();assert_eq!(decoded.owner.content,large.owner.content);
+        let e=service.create(CreateChatSession{owner_user_id:owner,project_id:project,profile_id:profile,title:None}).await.unwrap();
+        unlocked(&f.state.db,&e.id).await;
+        let failed=service.message(owner,project,&e.id,MessageRequest{content:"usagefail".into(),request_id:"444444444444".into()}).await.unwrap();
+        assert_eq!(failed.status,"failed");assert_eq!(failed.usage.as_ref().unwrap().input_tokens,Some(9));assert!(failed.agent.is_none());
+        unlocked(&f.state.db,&e.id).await;
+        let reopened=service.history(owner,project,&e.id).await.unwrap();assert_eq!(reopened.turns[0].usage.as_ref().unwrap().input_tokens,Some(9));
         unlocked(&f.state.db,&a.id).await;service.delete(owner,project,&a.id).await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT COUNT(*) FROM chat_user_messages WHERE owner_user_id=? AND project_id=? AND session_id=?").bind(owner).bind(project).bind(&a.id).fetch_one(&f.state.db).await.unwrap();assert_eq!(remaining,0);
     }).catch_unwind().await;

@@ -64,6 +64,26 @@ impl ChatTransport {
         }
     }
 
+    /// Return raw protocol content together with measured, normalized usage for one response.
+    /// Trả nội dung protocol kèm usage chuẩn hóa và timing đo được của một response.
+    pub(crate) async fn observed_round(
+        &self,
+        history: &Value,
+        tools: &Value,
+        round: u64,
+    ) -> Result<(Value, crate::modules::chat_sessions::model::ChatUsage), AppError> {
+        let started = std::time::Instant::now();
+        let response = self.round(history, tools).await?;
+        let mut usage = crate::modules::chat_sessions::model::ChatUsage::default();
+        usage.record(
+            round,
+            &response,
+            matches!(self, Self::Anthropic(_)),
+            started.elapsed().as_millis() as u64,
+        );
+        Ok((response, usage))
+    }
+
     /// Dispatch a protocol-specific tool round using the same profile as normal chat.
     /// Dispatch vòng tool theo protocol với cùng profile chat thường.
     pub(crate) async fn round(&self, history: &Value, tools: &Value) -> Result<Value, AppError> {
@@ -81,13 +101,20 @@ impl ChatTransport {
                         })
                     })
                     .collect::<Vec<_>>();
+                // Provider-owned web search is billed and executed by Anthropic; it is not an MCP tool.
+                // Web search builtin do provider thực thi; không phải MCP tool của ForgeRust.
+                let mut anthropic_tools = anthropic_tools;
+                anthropic_tools
+                    .push(json!({"type":"web_search_20250305","name":"web_search","max_uses":5}));
                 transport
                     .chat_round(history, &Value::Array(anthropic_tools))
                     .await
             }
             Self::OpenAi(transport) => {
+                let mut provider_tools = tools.as_array().ok_or(AppError::BadGateway)?.iter().map(|tool| json!({"type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"],"strict":false})).collect::<Vec<_>>();
+                provider_tools.push(json!({"type":"web_search_preview"}));
                 let mut body = json!({"model":transport.model,"input":history,"stream":false,"store":false,"max_output_tokens":4096,
-                    "tools": tools.as_array().ok_or(AppError::BadGateway)?.iter().map(|tool| json!({"type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["inputSchema"],"strict":false})).collect::<Vec<_>>()});
+                    "tools": provider_tools});
                 if let Some(effort) = &transport.effort {
                     body["reasoning"] = json!({"effort":effort});
                 }

@@ -16,6 +16,7 @@ mod context_tests;
 /// Tạo lượt test xác định với text nhiều dòng được escape.
 fn turn(sequence: u64) -> ChatTurn {
     ChatTurn {
+        usage: None,
         schema_version: 1,
         sequence,
         request_id: format!("{sequence:012x}"),
@@ -29,6 +30,7 @@ fn turn(sequence: u64) -> ChatTurn {
             provider: "openai".into(),
             model: "fixture".into(),
             created_at: "now".into(),
+            usage: None,
         }),
         status: "completed".into(),
         error_code: None,

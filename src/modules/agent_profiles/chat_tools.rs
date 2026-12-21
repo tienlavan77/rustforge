@@ -56,6 +56,7 @@ pub(crate) fn parse(value: &Value, anthropic: bool) -> Result<Vec<Block>, AppErr
                     arguments: item["input"].clone(),
                 });
             }
+            Some("server_tool_use" | "web_search_tool_result") if anthropic => {}
             Some("function_call") if !anthropic => {
                 if !item["name"].as_str().is_some_and(is_chat_tool)
                     || item.get("status").is_some_and(|s| s != "completed")
@@ -72,6 +73,7 @@ pub(crate) fn parse(value: &Value, anthropic: bool) -> Result<Vec<Block>, AppErr
                     arguments: serde_json::from_str(raw).map_err(|_| fail())?,
                 });
             }
+            Some("web_search_call") if !anthropic => {}
             Some("message") if !anthropic => {
                 if item["role"] != "assistant" {
                     return Err(fail());
@@ -92,7 +94,17 @@ pub(crate) fn parse(value: &Value, anthropic: bool) -> Result<Vec<Block>, AppErr
         }
     }
     let has_calls = blocks.iter().any(|b| matches!(b, Block::Call { .. }));
-    if anthropic && (value["stop_reason"] == "tool_use") != has_calls {
+    let has_builtin_search = array.iter().any(|item| {
+        (anthropic
+            && matches!(
+                item["type"].as_str(),
+                Some("server_tool_use" | "web_search_tool_result")
+            ))
+            || (!anthropic && item["type"] == "web_search_call")
+    });
+    // Anthropic builtin web search may finish with end_turn after its server-side search.
+    // Anthropic builtin web search có thể kết thúc end_turn sau khi provider tự tìm xong.
+    if anthropic && value["stop_reason"] == "tool_use" && !(has_calls || has_builtin_search) {
         return Err(fail());
     }
     for block in &blocks {
@@ -173,5 +185,40 @@ mod tests {
         append_results(&mut h, &[("y".into(), "ok".into(), false)], false).unwrap();
         assert_eq!(h[1]["type"], "function_call_output");
         assert_eq!(h[1]["call_id"], "y");
+    }
+
+    /// Accept provider-owned web search blocks without exposing them as ForgeRust dispatches.
+    /// Nhận block web search do provider sở hữu mà không biến thành dispatch ForgeRust.
+    #[test]
+    fn provider_builtin_web_search_blocks_are_transparent() {
+        let anthropic = json!({"type":"message","role":"assistant","stop_reason":"tool_use","content":[
+            {"type":"server_tool_use","id":"search_1","name":"web_search","input":{"query":"Rust"}},
+            {"type":"web_search_tool_result","tool_use_id":"search_1","content":[]},
+            {"type":"text","text":"Rust result"}
+        ]});
+        let blocks = parse(&anthropic, true).unwrap();
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text(text) if text == "Rust result"))
+        );
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| matches!(block, Block::Call { .. }))
+        );
+        let mut end_turn = anthropic.clone();
+        end_turn["stop_reason"] = json!("end_turn");
+        assert!(parse(&end_turn, true).is_ok());
+        let openai = json!({"object":"response","status":"completed","output":[
+            {"type":"web_search_call","id":"search_1","status":"completed"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"OpenAI result"}]}
+        ]});
+        let blocks = parse(&openai, false).unwrap();
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text(text) if text == "OpenAI result"))
+        );
     }
 }
