@@ -110,3 +110,51 @@ vì thiếu two-version production rollout/Remote CI. Bổ sung này không đó
 - `cargo check --all-targets` trước hai sửa preflight cuối: PASS
   (`/tmp/forgerust-release-auto-check.log`); source cuối đã được compile bởi targeted test/build.
   Formatter và diff check PASS. Chưa có full regression hoặc GitHub push integration cho nhánh mới.
+
+## Revision 1.3 — installation-local binaries, dev isolation và lỗi project CLI
+
+Kế thừa báo cáo Revision 1–1.2: implementation distribution đã có targeted evidence local;
+nghiệm thu tổng thể còn PARTIAL, các gap two-version rollout, fault injection và máy sạch
+chưa được đóng. User đã báo workflow release v1.0.3 thành công sau các revision trên;
+thay đổi source dưới đây chưa được publish hoặc triển khai vào production đang chạy.
+
+- Installer mới đặt `releases/`, `current`, symlink CLI/server và state trong installation root.
+  Không tạo binary store mới trong `~/.local/share/forgerust`; `~/.local/bin/forgerust` chỉ là
+  launcher. Không chmod toàn bộ thư mục project thành private như store user-global cũ.
+- Launcher cấp `.env` installation, giữ cwd khi gọi `project create`/chat; lifecycle command
+  chuyển về installation root. Config loader cũng nhận diện root từ executable trong releases;
+  binary dev dùng `.env` dev, không tự lấy cấu hình production từ HOME. Explicit config vẫn ưu tiên.
+- Shared store resolver dùng installation root; legacy store chỉ được nhận khi project_root
+  khớp. Không tự di chuyển deployment cũ hoặc restart server. Installer/update/rollback kiểm tra
+  capability `installation-root-v1`, từ chối binary không tương thích trước khi switch/stop.
+- `install-bin` từ chối debug build và executable nằm trong `target/`, kể cả `--force`.
+  Không cài CLI/server dev vào `.local/bin` trong phiên này.
+- `project create` không xóa lỗi config nữa. Lỗi pool được phân loại access denied, quyền schema,
+  database không tồn tại, network, TLS, invalid config, protocol và timeout; không xuất URL,
+  password hay raw driver/server messages.
+- Read-only probe dùng `.env` production hiện có trả `DB_ACCESS_DENIED`. Đây là bằng chứng
+  MariaDB từ chối credential được CLI nạp, chưa đủ kết luận password sai ở đâu. Không đổi
+  credential, quyền user, database hoặc dữ liệu project để làm probe PASS.
+
+Evidence cho revision này:
+
+| Kiểm tra | Kết quả | Log |
+|---|---|---|
+| Installer/layout/launcher/cwd/quoted paths/signature guards | 5 PASS, 0 FAIL, 0 ignored | `/tmp/forgerust-local-layout-installer.log` |
+| Distribution regression | 7 PASS, 0 FAIL, 1 ignored | `/tmp/forgerust-local-layout-regression.log` |
+| Connection error redaction | 1 PASS, 0 FAIL, 0 ignored | `/tmp/forgerust-db-diagnostic-test.log` |
+| Dev install-bin với HOME tạm | PASS: exit 1, không tạo HOME/.local | `/tmp/forgerust-dev-install-guard.log` |
+| Check all targets | PASS, warning hiện hữu | `/tmp/forgerust-local-layout-check-final.log` |
+| Build CLI và server | PASS; binary ở target/debug, version 1.0.3 | `/tmp/forgerust-local-layout-build-final.log` |
+| Format root/installer, diff check | PASS | `cargo fmt --all --check`, `cargo fmt --manifest-path installer/Cargo.toml --check`, `git diff --check` |
+
+Smoke binary mới: `forgerust distribution-layout` trả `installation-root-v1`; CLI/server
+đều báo 1.0.3. Đây là build source dev hiện tại, không phải artifact production đã publish.
+
+Test bị ignored yêu cầu MariaDB disposable có quyền CREATE DATABASE; không bật test đó trên
+database production. MCP code_search đã dùng; code_read trả invalid_request, nên đọc source
+đúng path qua tool shell làm fallback, không coi code_read đã thành công.
+
+Không chạy full project test suite, migrate, publish GitHub hay restart production trong revision
+này. Chuyển deployment đã cài sang layout mới cần release mới và cửa sổ dừng server/worker cũ;
+giữ `.env`, database và `.forgerust/`, không tự xóa legacy store.

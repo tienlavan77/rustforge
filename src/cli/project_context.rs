@@ -17,7 +17,49 @@ use crate::{
 /// Tạo pool operator bằng loader control-plane tin cậy dùng chung.
 pub async fn create_project_cli_pool() -> Result<MySqlPool, Box<dyn std::error::Error>> {
     let settings = crate::config::ControlPlaneSettings::load()?;
-    Ok(create_pool(&settings.database).await?)
+    create_pool(&settings.database)
+        .await
+        .map_err(|error| io::Error::other(database_connection_diagnostic(&error)).into())
+}
+
+/// Classify connection failures without exposing credentials, URLs or server error text.
+/// Phân loại lỗi kết nối, không lộ credential, URL hoặc nội dung lỗi từ server.
+fn database_connection_diagnostic(error: &sqlx::Error) -> String {
+    let detail = match error {
+        sqlx::Error::Database(database) => {
+            let number = database
+                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .map(|error| error.number());
+            match number {
+                Some(1045 | 1698) => {
+                    "DB_ACCESS_DENIED: check database password and user account host permissions"
+                }
+                Some(1044) => "DB_PERMISSION_DENIED: user cannot access the configured database",
+                Some(1049) => "DB_NOT_FOUND: configured database does not exist",
+                _ => "DB_SERVER_REJECTED: MariaDB rejected the connection",
+            }
+        }
+        sqlx::Error::Tls(_) => {
+            "DB_TLS_FAILED: check ssl-mode and MariaDB certificate/TLS configuration"
+        }
+        sqlx::Error::Configuration(_) | sqlx::Error::InvalidArgument(_) => {
+            "DB_CONFIG_INVALID: check DATABASE_URL encoding and connection options"
+        }
+        sqlx::Error::Io(error) => {
+            return format!(
+                "Could not connect to the project database: DB_NETWORK_FAILED ({:?}); check host, port, DNS and firewall",
+                error.kind()
+            );
+        }
+        sqlx::Error::PoolTimedOut => {
+            "DB_TIMEOUT: connection pool acquire timeout; check database reachability and capacity"
+        }
+        sqlx::Error::Protocol(_) => {
+            "DB_PROTOCOL_FAILED: invalid database handshake or authentication protocol"
+        }
+        _ => "DB_CONNECTION_FAILED: database connection could not be established",
+    };
+    format!("Could not connect to the project database: {detail}")
 }
 
 /// Create the isolated worker pool with the same database and dedicated connection limits.
@@ -118,4 +160,39 @@ fn discover_project_root(mut current: PathBuf) -> Result<PathBuf, Box<dyn std::e
 #[allow(dead_code)]
 fn _root_marker(path: &Path) -> bool {
     path.join(".forgerust/project.json").is_file()
+}
+
+#[cfg(test)]
+mod connection_diagnostic_tests {
+    use super::*;
+
+    /// Preserve actionable categories while suppressing driver messages with credentials.
+    /// Giữ phân loại hữu ích, không đưa nội dung driver chứa credential ra màn hình.
+    #[test]
+    fn database_connection_diagnostics_redact_driver_details() {
+        let secret = "mysql://runtime:SECRET_PASSWORD@private-host/schema";
+        let cases = [
+            (
+                sqlx::Error::Io(io::Error::new(io::ErrorKind::ConnectionRefused, secret)),
+                "DB_NETWORK_FAILED",
+            ),
+            (
+                sqlx::Error::Tls(io::Error::other(secret).into()),
+                "DB_TLS_FAILED",
+            ),
+            (
+                sqlx::Error::Configuration(io::Error::other(secret).into()),
+                "DB_CONFIG_INVALID",
+            ),
+            (sqlx::Error::Protocol(secret.into()), "DB_PROTOCOL_FAILED"),
+            (sqlx::Error::PoolTimedOut, "DB_TIMEOUT"),
+        ];
+        for (error, expected) in cases {
+            let message = database_connection_diagnostic(&error);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("SECRET_PASSWORD"));
+            assert!(!message.contains("private-host"));
+            assert!(!message.contains("mysql://"));
+        }
+    }
 }

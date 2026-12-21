@@ -1,12 +1,15 @@
 # rustforge
 
-From the repository, install the CLI for your user:
+Run the development CLI from the repository without replacing the production command:
 
 ```bash
-cargo run --bin forgerust -- install-bin
-forgerust --version
+cargo build --bin forgerust
+./target/debug/forgerust --version
 ```
 
-The command installs to `~/.local/bin/forgerust`. Add `~/.local/bin` to
-`PATH` if your shell cannot find it. To update the installed binary, rerun
-the first command with `install-bin --force`.
+Development builds stay in `target/`; `install-bin` refuses development binaries even with
+`--force`. Bản dev nằm trong `target/`, không ghi đè CLI production.
+
+For production, use the Rust installer and the [installation guide](docs/relese-update/README.md).
+The installer keeps release binaries inside the selected installation directory;
+`~/.local/bin/forgerust` is only its launcher.

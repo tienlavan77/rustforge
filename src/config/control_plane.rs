@@ -41,8 +41,8 @@ pub(crate) struct ConfigSource {
 }
 
 impl ConfigSource {
-    /// Snapshot the environment and read the selected file or the current project .env.
-    /// Chụp environment và đọc file chỉ định hoặc .env của dự án hiện tại.
+    /// Read explicit config, the installed executable's config, or the development project .env.
+    /// Đọc config chỉ định, config của executable đã cài, hoặc .env dự án development.
     pub(crate) fn load() -> Result<Self, SettingsError> {
         let process = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
@@ -61,11 +61,17 @@ impl ConfigSource {
         }
         let path = Some(match explicit {
             Some(path) => PathBuf::from(path),
-            None => env::current_dir()
+            None => FileService::installed_config_path()
                 .map_err(|_| {
-                    SettingsError::new("Cannot resolve project configuration root".into())
+                    SettingsError::new("Cannot resolve installed ForgeRust configuration".into())
                 })?
-                .join(".env"),
+                .unwrap_or(
+                    env::current_dir()
+                        .map_err(|_| {
+                            SettingsError::new("Cannot resolve project configuration root".into())
+                        })?
+                        .join(".env"),
+                ),
         });
         let file = match path {
             Some(path) => match FileService::read_control_plane_env(&path) {

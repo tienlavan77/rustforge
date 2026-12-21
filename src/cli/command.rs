@@ -48,6 +48,8 @@ pub enum CliCommand {
     #[command(hide = true)]
     DistributionSchema,
     #[command(hide = true)]
+    DistributionLayout,
+    #[command(hide = true)]
     DistributionVerifySchema,
 
     /// Open persistent chat or manage session metadata.
@@ -147,7 +149,8 @@ pub enum CliCommand {
     /// Run pending database migrations.
     Migrate,
 
-    /// Install this executable in the current user's ~/.local/bin.
+    /// Install a production executable; development builds are refused, including --force.
+    /// Cài executable production; từ chối bản dev kể cả khi có --force.
     InstallBin {
         /// Replace an existing installation.
         #[arg(long)]

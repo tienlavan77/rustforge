@@ -224,6 +224,9 @@ async fn activate(
     next: &Manifest,
     dir: &Path,
 ) -> Result<()> {
+    if store.0.canonicalize()? == old.project_root.canonicalize()? {
+        require_local_layout(dir)?;
+    }
     workers_stopped(store)?;
     let (_, previous) = saved(store, &old.current)?;
     // Exact schema compatibility is the initial policy. Cross-schema updates require a future
@@ -281,6 +284,18 @@ async fn activate(
         return Err(error);
     }
     println!("Installed ForgeRust {}", next.version);
+    Ok(())
+}
+
+/// Refuse releases that cannot operate an installation-local store before stopping the server.
+/// Từ chối release không hỗ trợ kho tại installation trước khi dừng server.
+fn require_local_layout(dir: &Path) -> Result<()> {
+    let output = Command::new(dir.join("forgerust"))
+        .arg("distribution-layout")
+        .output()?;
+    if !output.status.success() || output.stdout != b"installation-root-v1\n" {
+        return Err("Target release does not support installation-local binaries; update/rollback refused before stopping server".into());
+    }
     Ok(())
 }
 /// Download a signed GitHub release before stopping any managed process.

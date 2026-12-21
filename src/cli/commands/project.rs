@@ -473,9 +473,7 @@ async fn execute_create(command: ProjectCommand) -> Result<(), Box<dyn std::erro
     // Check the filesystem before loading database settings so path errors are
     // reported even when DATABASE_URL is missing or invalid.
     input.root_path = validate_root_path(&input.root_path)?;
-    let pool = create_project_cli_pool()
-        .await
-        .map_err(|_| io::Error::other("Could not connect to the project database"))?;
+    let pool = create_project_cli_pool().await?;
     let result = create_project(&pool, input).await;
     pool.close().await;
     let project = result?;

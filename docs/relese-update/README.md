@@ -51,9 +51,36 @@ Nếu đã cài binary nhưng setup gián đoạn, chạy từ project root:
 ~/.local/bin/forgerust setup
 ```
 
-Thêm `~/.local/bin` vào PATH nếu shell chưa có. CLI/server nằm trong release store
-`~/.local/share/forgerust/releases/<version>`; launcher chọn `current`. Thông tin previous và
-project root nằm trong `install-state.json`. Không lưu password Admin trong release state.
+Layout source mới (cần phát hành installer mới; installer `v1.0.3` đã publish vẫn dùng layout cũ):
+
+```text
+<installation-root>/
+  .env
+  install-state.json
+  install.lock
+  releases/<version>/forgerust
+  releases/<version>/forgerust-server
+  current -> releases/<version>
+  forgerust -> current/forgerust
+  forgerust-server -> current/forgerust-server
+  .forgerust/
+```
+
+Thêm `~/.local/bin` vào PATH nếu shell chưa có. File `~/.local/bin/forgerust` chỉ là launcher;
+binary production nằm trong thư mục cài đặt. Launcher chọn `.env` installation nếu không có
+`FORGERUST_CONFIG_FILE` tường minh. Lệnh `project create` giữ working directory của source
+project, không đăng ký nhầm thư mục cài đặt. Update/rollback dùng cùng store tại installation.
+Các installation cũ vẫn đọc được store `~/.local/share/forgerust` khi root trong state khớp;
+thay đổi source không tự di chuyển binary/data hoặc restart server cũ.
+
+CLI dev chạy qua `./target/debug/forgerust`; `install-bin --force` cũng không được phép đưa
+binary dev ra `~/.local/bin`. Không lưu password Admin trong release state.
+
+Khi chuyển installation cũ sang layout mới: dùng một release mới hỗ trợ `installation-root-v1`,
+dừng server/worker cũ rồi chạy installer mới với cùng thư mục cài đặt. Installer giữ `.env` và
+database, tải binary vào `releases/` tại đó và cập nhật launcher. Không tự xóa store cũ.
+Installer/update/rollback từ chối binary chưa hỗ trợ layout mới trước khi chuyển `current`;
+không dùng installer mới để cài lại CLI cũ `v1.0.3`.
 
 ## Update và rollback
 
@@ -78,7 +105,6 @@ Giữ backup database trước rollout production.
 
 ```bash
 forgerust version
-forgerust status
 forgerust start       # khởi động và theo dõi log qua các lần restart
 forgerust restart
 forgerust stop
@@ -105,17 +131,17 @@ và Actions secret `FORGERUST_RELEASE_SIGNING_KEY` chứa private key PEM tươn
 maintainer quản lý, không commit vào source hoặc artifact. Build CLI/installer nhúng cùng public
 trust anchor; thiếu key thì từ chối cài/update. Chưa có cơ chế xoay trust key tự động.
 
-Version trong `Cargo.toml` root và `installer/Cargo.toml` phải giống nhau và khớp version phát hành.
-Với source hiện tại, version là `1.0.1`; chỉ chạy lệnh thật sau khi release `v1.0.1` đã được
-kiểm thử và được phép publish. Ví dụ:
+Lệnh release mới tự đồng bộ version được yêu cầu vào hai manifest và hai lock file;
+không cần sửa thủ công từng file hay cài binary dev vào `~/.local/bin`.
+Chỉ chạy lệnh phát hành thật sau khi đã kiểm thử source. Ví dụ dùng CLI dev đã build:
 
 ```bash
-forgerust release 1.0.1 --dry-run
-forgerust release 1.0.1
+./target/debug/forgerust release 1.0.4 --dry-run
+./target/debug/forgerust release 1.0.4
 ```
 
-Lệnh thật tự stage/commit source thuộc các thư mục đã cho phép với message `Release ForgeRust 1.0.1`,
-rồi push branch hiện tại và annotated tag `v1.0.1` cùng một atomic push. `--dry-run` chỉ liệt kê
+Lệnh thật tự stage/commit source thuộc các thư mục đã cho phép với message `Release ForgeRust 1.0.4`,
+rồi push branch hiện tại và annotated tag `v1.0.4` cùng một atomic push. `--dry-run` chỉ liệt kê
 file dự kiến commit và file bị loại, không stage/commit/push. File `.env`, private key `.pem`/`.key`,
 `.forgerust/` và fixture ngoài danh sách không được tự commit; nếu đã stage các file bị loại, lệnh
 từ chối để người dùng unstage. Bộ lọc path không thay thế review secret vô tình viết trong source.

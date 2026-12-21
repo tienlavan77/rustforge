@@ -36,6 +36,7 @@ pub async fn dispatch(command: CliCommand) {
                 std::process::exit(1);
             }
         }
+        CliCommand::DistributionLayout => println!("installation-root-v1"),
         CliCommand::DistributionSchema => println!(
             "{}",
             crate::infrastructure::database::migration::schema_fingerprint()

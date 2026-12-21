@@ -1,18 +1,27 @@
-//! Install the CLI and its built companion server atomically per executable.
-//! Cài CLI và server đã build đi kèm, thay nguyên tử từng executable.
+//! Install production executables while preventing development builds from replacing the launcher.
+//! Cài executable production, chặn binary development ghi đè launcher.
 
 use std::{env, fs, io};
 
 use uuid::Uuid;
 
-/// Install the running executable in the current user's bin directory.
-/// Cài binary đang chạy vào thư mục bin của người dùng hiện tại.
+/// Install a production executable; refuse development builds before touching the bin directory.
+/// Cài executable production; từ chối binary development trước khi đụng thư mục bin.
 pub fn execute(force: bool) -> io::Result<()> {
+    let source = env::current_exe()?.canonicalize()?;
+    if cfg!(debug_assertions)
+        || source
+            .ancestors()
+            .any(|path| path.file_name().is_some_and(|name| name == "target"))
+    {
+        return Err(io::Error::other(
+            "Development builds stay in target/: run ./target/debug/forgerust; use the production installer to manage ~/.local/bin/forgerust",
+        ));
+    }
     let home = env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
     let directory = std::path::PathBuf::from(home).join(".local/bin");
-    let source = env::current_exe()?.canonicalize()?;
     fs::create_dir_all(&directory)?;
     let directory = directory.canonicalize()?;
     let destination = directory.join("forgerust");

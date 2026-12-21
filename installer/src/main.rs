@@ -217,21 +217,28 @@ fn publish(store: &Path, home: &Path, root: &Path, selected: &str, key: &str) ->
             return Err("Interrupted installation has invalid executable content".into());
         }
     }
+    let layout = Command::new(target.join("forgerust"))
+        .arg("distribution-layout")
+        .output()?;
+    if !layout.status.success() || layout.stdout != b"installation-root-v1\n" {
+        return Err("Selected release does not support installation-local binaries; use a compatible installer/release".into());
+    }
     let new = store.join(format!(".current-{}", std::process::id()));
     std::os::unix::fs::symlink(format!("releases/{selected}"), &new)?;
     fs::rename(new, store.join("current"))?;
     File::open(store)?.sync_all()?;
     let bin = home.join(".local/bin");
     fs::create_dir_all(&bin)?;
-    let quoted = store
-        .to_str()
-        .ok_or("Installation path must be UTF-8")?
-        .replace('\'', "'\\''");
     atomic(
         &bin.join("forgerust"),
-        format!("#!/bin/sh\nexec '{quoted}/current/forgerust' \"$@\"\n").as_bytes(),
+        launcher_script(store)?.as_bytes(),
         0o755,
     )?;
+    for name in ["forgerust", "forgerust-server"] {
+        let temporary = store.join(format!(".{name}-{}", std::process::id()));
+        std::os::unix::fs::symlink(format!("current/{name}"), &temporary)?;
+        fs::rename(temporary, store.join(name))?;
+    }
     let state = serde_json::json!({"current":selected,"previous":null,"project_root":root});
     atomic(
         &store.join("install-state.json"),
@@ -240,6 +247,18 @@ fn publish(store: &Path, home: &Path, root: &Path, selected: &str, key: &str) ->
     )?;
     atomic(&store.join("install-journal.json"), b"null", 0o600)?;
     Ok(())
+}
+
+/// Bind production configuration without changing a project command's working directory.
+/// Gắn config production nhưng giữ working directory cho command thao tác project.
+fn launcher_script(store: &Path) -> Result<String> {
+    let quoted = store
+        .to_str()
+        .ok_or("Installation path must be UTF-8")?
+        .replace('\'', "'\\''");
+    Ok(format!(
+        "#!/bin/sh\nif [ -z \"${{FORGERUST_CONFIG_FILE+x}}\" ]; then export FORGERUST_CONFIG_FILE='{quoted}/.env'; fi\ncase \"${{1-}}\" in server|start|stop|restart|setup|update|rollback|status|migrate) cd '{quoted}' || exit 1;; esac\nexec '{quoted}/current/forgerust' \"$@\"\n"
+    ))
 }
 /// Run setup after releasing the installation lock so the wizard can obtain it.
 /// Chạy setup sau khi nhả installation lock để wizard lấy được khóa.
@@ -274,12 +293,10 @@ fn install(options: Options) -> Result<()> {
         return Err("Project root must be a directory".into());
     }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is required")?);
-    let store = home.join(".local/share/forgerust");
-    fs::create_dir_all(&store)?;
+    let store = root.clone();
     if fs::symlink_metadata(&store)?.file_type().is_symlink() {
         return Err("Unsafe installation root".into());
     }
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -417,6 +434,53 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Preserve project cwd and explicit config while lifecycle commands select the installation.
+    /// Giữ cwd project/config tường minh; command lifecycle chuyển đúng thư mục installation.
+    #[test]
+    fn launcher_binds_config_and_preserves_project_cwd() {
+        let fixture = std::env::temp_dir().join(format!("fr-launcher-{}", std::process::id()));
+        let store = fixture.join("install ' $ directory");
+        let project = fixture.join("project");
+        fs::create_dir_all(store.join("current")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let executable = store.join("current/forgerust");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$FORGERUST_CONFIG_FILE\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = fixture.join("launcher");
+        fs::write(&launcher, launcher_script(&store).unwrap()).unwrap();
+        let output = Command::new("sh")
+            .arg(&launcher)
+            .args(["project", "create"])
+            .env_remove("FORGERUST_CONFIG_FILE")
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected = format!(
+            "{}\n{}\nproject\ncreate\n",
+            project.display(),
+            store.join(".env").display()
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        let output = Command::new("sh")
+            .arg(&launcher)
+            .args(["server", "restart"])
+            .env("FORGERUST_CONFIG_FILE", "custom-config")
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\ncustom-config\nserver\nrestart\n", store.display())
+        );
+        fs::remove_dir_all(fixture).unwrap();
+    }
     /// Keep release selection distinct from Clap's automatic version flag.
     /// Giữ chọn release riêng với flag version tự động của Clap.
     #[test]
@@ -469,10 +533,9 @@ mod tests {
         ));
         let home = root.join("home");
         let project = root.join("project");
-        let store = home.join(".local/share/forgerust");
+        let store = project.clone();
         let target = store.join("releases/1.0.0");
         fs::create_dir_all(&target).unwrap();
-        fs::create_dir(&project).unwrap();
         fs::write(project.join(".env"), b"AUTH_JWT_SECRET=preserved\n").unwrap();
         let private = root.join("key.pem");
         assert!(
@@ -492,9 +555,14 @@ mod tests {
             .unwrap();
         let key = String::from_utf8(public.stdout).unwrap();
         for name in ["forgerust", "forgerust-server"] {
-            fs::write(target.join(name), b"fixture-binary").unwrap();
+            fs::write(
+                target.join(name),
+                b"#!/bin/sh\nprintf 'installation-root-v1\\n'\n",
+            )
+            .unwrap();
+            fs::set_permissions(target.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let value = serde_json::json!({"schema_version":1,"version":"1.0.0","target":"x86_64-unknown-linux-gnu","commit":"a".repeat(40),"schema_sha256":format!("sha256:{}","a".repeat(64)),"files":[{"name":"forgerust","bytes":14,"sha256":checksum(&target.join("forgerust")).unwrap()},{"name":"forgerust-server","bytes":14,"sha256":checksum(&target.join("forgerust-server")).unwrap()}]});
+        let value = serde_json::json!({"schema_version":1,"version":"1.0.0","target":"x86_64-unknown-linux-gnu","commit":"a".repeat(40),"schema_sha256":format!("sha256:{}","a".repeat(64)),"files":[{"name":"forgerust","bytes":fs::metadata(target.join("forgerust")).unwrap().len(),"sha256":checksum(&target.join("forgerust")).unwrap()},{"name":"forgerust-server","bytes":fs::metadata(target.join("forgerust-server")).unwrap().len(),"sha256":checksum(&target.join("forgerust-server")).unwrap()}]});
         fs::write(
             target.join("manifest.json"),
             serde_json::to_vec(&value).unwrap(),
@@ -517,6 +585,18 @@ mod tests {
             fs::read_link(store.join("current")).unwrap(),
             PathBuf::from("releases/1.0.0")
         );
+        assert_eq!(
+            fs::read_link(project.join("forgerust")).unwrap(),
+            PathBuf::from("current/forgerust")
+        );
+        assert_eq!(
+            fs::read_link(project.join("forgerust-server")).unwrap(),
+            PathBuf::from("current/forgerust-server")
+        );
+        let launcher = fs::read_to_string(home.join(".local/bin/forgerust")).unwrap();
+        assert!(launcher.contains("FORGERUST_CONFIG_FILE"));
+        assert!(launcher.contains(project.to_str().unwrap()));
+        assert!(!home.join(".local/share/forgerust").exists());
         assert_eq!(
             fs::read(project.join(".env")).unwrap(),
             b"AUTH_JWT_SECRET=preserved\n"
