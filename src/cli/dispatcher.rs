@@ -7,6 +7,58 @@ use crate::cli::command::CliCommand;
 /// Phân phối command CLI tới handler tương ứng.
 pub async fn dispatch(command: CliCommand) {
     match command {
+        CliCommand::Setup { no_start } => {
+            let root = std::env::current_dir();
+            let result = match root {
+                Ok(root) => crate::modules::distribution::setup(&root, no_start).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                eprintln!("Setup failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Release { version, dry_run } => {
+            if let Err(error) = crate::modules::distribution::release(&version, dry_run) {
+                eprintln!("Release failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Update { version, check } => {
+            if let Err(error) = crate::modules::distribution::update(version, check).await {
+                eprintln!("Update failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::Rollback { version } => {
+            if let Err(error) = crate::modules::distribution::rollback(version).await {
+                eprintln!("Rollback failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        CliCommand::DistributionSchema => println!(
+            "{}",
+            crate::infrastructure::database::migration::schema_fingerprint()
+        ),
+        CliCommand::DistributionVerifySchema => {
+            let result = async {
+                let settings = crate::config::ControlPlaneSettings::load()?;
+                let pool = crate::infrastructure::database::create_pool(&settings.database)
+                    .await
+                    .map_err(|_| "Database connection failed (redacted)")?;
+                let result =
+                    crate::infrastructure::database::migration::verify_migrations(&pool).await;
+                pool.close().await;
+                result.map_err(|_| "Installed database does not match release migrations")?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("Schema check failed: {error}");
+                std::process::exit(1);
+            }
+        }
+
         CliCommand::Chat {
             project_id,
             session_id,

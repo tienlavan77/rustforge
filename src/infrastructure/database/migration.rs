@@ -77,3 +77,18 @@ pub async fn verify_migrations(pool: &MySqlPool) -> Result<(), MigrateError> {
     }
     Ok(())
 }
+
+/// Fingerprint the embedded up-migration contract for signed release compatibility.
+/// Fingerprint contract up-migration nhúng để kiểm tra tương thích release có chữ ký.
+pub fn schema_fingerprint() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for migration in MIGRATOR
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+    {
+        hash.update(migration.version.to_be_bytes());
+        hash.update(migration.checksum.as_ref());
+    }
+    format!("sha256:{:x}", hash.finalize())
+}

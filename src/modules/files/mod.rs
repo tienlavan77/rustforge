@@ -14,3 +14,5 @@ pub mod service;
 pub use model::SearchScope;
 
 pub mod workspace_transaction;
+
+pub(crate) mod distribution;

@@ -78,8 +78,8 @@ impl fmt::Display for SettingsError {
 impl std::error::Error for SettingsError {}
 
 impl Settings {
-    /// Load explicit server environment and trusted config without discovering a cwd `.env`.
-    /// Đọc environment server tường minh và config tin cậy, không tự tìm `.env` tại cwd.
+    /// Load server environment and the selected or current-project `.env`.
+    /// Đọc environment server và `.env` được chọn hoặc của dự án hiện tại.
     pub fn from_env() -> Result<Self, SettingsError> {
         let source = ConfigSource::load()?;
         let environment = Environment::parse(

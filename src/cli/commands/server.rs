@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Start và xem log, hoặc quản lý server nền mà không ngắt các terminal đọc log.
 pub fn execute(command: Option<crate::cli::command::ServerCommand>) -> Result<()> {
     match command.unwrap_or(crate::cli::command::ServerCommand::Status) {
+        crate::cli::command::ServerCommand::Launch => start_detached(),
         crate::cli::command::ServerCommand::Start => {
             {
                 let _guard = lifecycle_lock()?;
@@ -61,9 +62,7 @@ fn lifecycle_lock() -> Result<fs::File> {
 /// Resolve only a loopback address for managing a local server process.
 /// Chỉ resolve địa chỉ loopback để quản lý process server cục bộ.
 fn server_address() -> Result<SocketAddr> {
-    let url = reqwest::Url::parse(
-        &std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into()),
-    )?;
+    let url = reqwest::Url::parse(&crate::config::local_server_url()?)?;
     let address = (
         url.host_str().ok_or("missing server host")?,
         url.port_or_known_default().ok_or("missing server port")?,
@@ -272,6 +271,12 @@ fn start() -> Result<()> {
     }
     let mut child = Command::new("setsid")
         .arg(server_binary())
+        .env(
+            "FORGERUST_CONFIG_FILE",
+            std::env::var_os("FORGERUST_CONFIG_FILE")
+                .map(PathBuf::from)
+                .unwrap_or(std::env::current_dir()?.join(".env")),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -348,4 +353,17 @@ fn status() -> Result<()> {
         None => println!("Server: not managed by this CLI"),
     }
     Ok(())
+}
+
+/// Start without entering the log follower, retaining lifecycle serialization.
+/// Khởi động không vào log follower, giữ tuần tự hóa lifecycle.
+pub(crate) fn start_detached() -> Result<()> {
+    let _guard = lifecycle_lock()?;
+    start()
+}
+/// Return whether this root has a managed live server, rejecting ambiguous ownership.
+/// Trả server đang chạy được quản lý của root, từ chối ownership mơ hồ.
+pub(crate) fn managed_running() -> Result<bool> {
+    let _guard = lifecycle_lock()?;
+    Ok(owned_pid()?.is_some())
 }

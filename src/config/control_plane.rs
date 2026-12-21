@@ -16,8 +16,8 @@ pub struct ControlPlaneSettings {
 }
 
 impl ControlPlaneSettings {
-    /// Load prefixed process variables and one trusted config file, without cwd discovery.
-    /// Đọc biến process có prefix và một file tin cậy, không tự dò file tại cwd.
+    /// Load prefixed process variables and the selected project dotenv.
+    /// Đọc biến process có prefix và dotenv dự án đã chọn.
     pub fn load() -> Result<Self, SettingsError> {
         Self::from_source(&ConfigSource::load()?)
     }
@@ -41,8 +41,8 @@ pub(crate) struct ConfigSource {
 }
 
 impl ConfigSource {
-    /// Snapshot the environment and read only the explicitly selected or user config file.
-    /// Chụp environment và chỉ đọc file được chỉ định hoặc file cấu hình user.
+    /// Snapshot the environment and read the selected file or the current project .env.
+    /// Chụp environment và đọc file chỉ định hoặc .env của dự án hiện tại.
     pub(crate) fn load() -> Result<Self, SettingsError> {
         let process = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
@@ -59,10 +59,13 @@ impl ConfigSource {
                 "FORGERUST_CONFIG_FILE must not be empty".into(),
             ));
         }
-        let path = explicit.map(PathBuf::from).or_else(|| {
-            process
-                .get("HOME")
-                .map(|home| PathBuf::from(home).join(".config/forgerust/.env"))
+        let path = Some(match explicit {
+            Some(path) => PathBuf::from(path),
+            None => env::current_dir()
+                .map_err(|_| {
+                    SettingsError::new("Cannot resolve project configuration root".into())
+                })?
+                .join(".env"),
         });
         let file = match path {
             Some(path) => match FileService::read_control_plane_env(&path) {
@@ -117,7 +120,7 @@ impl ConfigSource {
     /// Kiểm tra URL database đã chọn trước khi tạo pool hoặc chạy migration.
     pub(crate) fn database(&self, legacy_process: bool) -> Result<DatabaseSettings, SettingsError> {
         let url = self.value("DATABASE_URL", legacy_process).ok_or_else(|| SettingsError::new(
-            "ForgeRust control-plane database is not configured; set FORGERUST_DATABASE_URL or FORGERUST_CONFIG_FILE or ~/.config/forgerust/.env".into()
+            "ForgeRust control-plane database is not configured; set FORGERUST_DATABASE_URL or FORGERUST_CONFIG_FILE or the project .env".into()
         ))?;
         let valid = url::Url::parse(&url)
             .ok()

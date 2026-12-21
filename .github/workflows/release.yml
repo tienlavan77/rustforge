@@ -1,0 +1,84 @@
+# Signed Linux release artifacts built from immutable version tags.
+# Artifact Linux có chữ ký, build từ tag version bất biến.
+name: ForgeRust Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: fixture
+          MARIADB_DATABASE: forgerust_release_test
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      FORGERUST_DATABASE_URL: mysql://root:fixture@127.0.0.1:3306/forgerust_release_test
+      FORGERUST_RELEASE_PUBLIC_KEY: ${{ vars.FORGERUST_RELEASE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require pinned public trust anchor
+        run: test -n "$FORGERUST_RELEASE_PUBLIC_KEY"
+      - name: Formatting and compile gate
+        run: |
+          cargo fmt --all --check
+          cargo check --locked --all-targets
+      - name: Distribution and lifecycle tests
+        run: |
+          cargo test --locked --lib distribution -- --test-threads=1
+          cargo test --locked --lib distribution_bootstrap_admin_database -- --ignored --test-threads=1
+          cargo test --locked --test server_cli -- --test-threads=1
+          cargo test --locked --manifest-path installer/Cargo.toml
+      - name: Build production executables
+        run: |
+          cargo build --release --locked --bin forgerust --bin forgerust-server
+          cargo build --release --locked --manifest-path installer/Cargo.toml
+      - name: Smoke test
+        run: |
+          target/release/forgerust --version
+          target/release/forgerust update --help
+          target/release/forgerust rollback --help
+          target/release/forgerust distribution-schema
+      - name: Sign release
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          FORGERUST_RELEASE_SIGNING_KEY: ${{ secrets.FORGERUST_RELEASE_SIGNING_KEY }}
+        run: python3 scripts/distribution/package_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-release
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    environment: production-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-release
+          path: dist
+      - name: Publish complete release after all gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$TAG" == *-* ]]; then
+            gh release create "$TAG" dist/* --title "ForgeRust $TAG" --generate-notes --prerelease
+          else
+            gh release create "$TAG" dist/* --title "ForgeRust $TAG" --generate-notes --latest
+          fi

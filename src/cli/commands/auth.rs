@@ -34,8 +34,7 @@ pub(crate) async fn interactive_login(username: Option<String>) -> Result<String
                 .into(),
         );
     }
-    let base =
-        std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into());
+    let base = crate::config::local_server_url()?;
     let endpoint = login_endpoint(&base)?;
     let username = match username {
         Some(value) => value,
@@ -103,8 +102,7 @@ fn token_unexpired(token: &str) -> bool {
 /// Forget this server's persisted credential; the caller ends its in-memory session.
 /// Quên credential lưu của server này; caller kết thúc phiên trong bộ nhớ.
 pub(crate) fn logout() -> Result<()> {
-    let base =
-        std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into());
+    let base = crate::config::local_server_url()?;
     FileService::cli_auth_remove(login_endpoint(&base)?.as_str())?;
     Ok(())
 }
@@ -208,8 +206,7 @@ async fn request_token(
     fallback: &str,
     force: bool,
 ) -> std::result::Result<String, AuthRefreshError> {
-    let base =
-        std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into());
+    let base = crate::config::local_server_url().map_err(|_| AuthRefreshError::Unavailable)?;
     let endpoint = login_endpoint(&base).map_err(|_| AuthRefreshError::Unavailable)?;
     let _lock = FileService::cli_auth_refresh_lock()
         .await
@@ -280,8 +277,7 @@ pub(crate) async fn authorized_send(
     fallback: &str,
 ) -> Result<reqwest::Response> {
     let retry = builder.try_clone();
-    let base =
-        std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into());
+    let base = crate::config::local_server_url()?;
     let endpoint = login_endpoint(&base)?;
     let target = builder
         .try_clone()
@@ -342,7 +338,7 @@ impl Drop for TerminalGuard {
 
 /// Read password keystrokes or pasted text as stars, including backspace and Ctrl-C.
 /// Đọc password gõ hoặc dán dưới dạng sao, hỗ trợ backspace và Ctrl-C.
-fn masked_password() -> Result<String> {
+pub(crate) fn masked_password() -> Result<String> {
     enable_raw_mode()?;
     let _guard = TerminalGuard;
     crossterm::execute!(io::stderr(), EnableBracketedPaste)?;

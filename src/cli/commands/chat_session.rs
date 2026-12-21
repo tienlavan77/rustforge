@@ -1437,8 +1437,7 @@ async fn request<T: DeserializeOwned, B: Serialize>(
 /// Accept HTTPS or loopback HTTP and reject credential-bearing server URLs.
 /// Nhận HTTPS hoặc HTTP loopback và từ chối server URL chứa credential.
 fn server_url() -> Result<String> {
-    let base =
-        std::env::var("FORGERUST_SERVER_URL").unwrap_or_else(|_| "http://127.0.0.1:3300".into());
+    let base = crate::config::local_server_url()?;
     let url = reqwest::Url::parse(&base)?;
     let loopback = matches!(
         url.host_str(),

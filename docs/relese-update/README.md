@@ -1,0 +1,80 @@
+# ForgeRust 1.0.0 — installer và vận hành release
+
+Installer viết bằng Rust, build độc lập trong `installer/`. Máy cài không cần Cargo/Python;
+target đầu tiên là Linux x86_64 GNU, cần OpenSSL 3, MariaDB có sẵn và kết nối HTTPS tới GitHub.
+Script Python trong `scripts/distribution/` chỉ dùng đóng gói trên CI.
+
+## Cài lần đầu
+
+Sau khi release thật đã publish, tải `forgerust-installer-linux-x86_64` từ
+<https://github.com/tienlavan77/rustforge/releases/tag/v1.0.0> qua HTTPS, rồi chạy:
+
+```bash
+chmod +x ./forgerust-installer-linux-x86_64
+./forgerust-installer-linux-x86_64 --project-root /duong/dan/du-an --version 1.0.0
+```
+
+Installer tải binary/manifest/chữ ký, xác minh trước khi thực thi và mở wizard tương tác.
+Wizard hỏi database, Admin, host/port; mặc định `127.0.0.1:3300`. Managed setup hiện hỗ trợ
+localhost, IP loopback và wildcard `0.0.0.0`/`::`; chưa hỗ trợ bind riêng một IP LAN.
+Password được che bằng `*`. JWT secret tự sinh. File `.env` nằm tại root dự án, quyền `0600`.
+Không ghi đè `.env` hoặc reset password Admin khi chạy lại.
+
+Nếu đã cài binary nhưng setup gián đoạn, chạy từ project root:
+
+```bash
+~/.local/bin/forgerust setup
+```
+
+Thêm `~/.local/bin` vào PATH nếu shell chưa có. CLI/server nằm trong release store
+`~/.local/share/forgerust/releases/<version>`; launcher chọn `current`. Thông tin previous và
+project root nằm trong `install-state.json`. Không lưu password Admin trong release state.
+
+## Update và rollback
+
+```bash
+forgerust --project-root /duong/dan/du-an update --check
+forgerust --project-root /duong/dan/du-an update
+forgerust --project-root /duong/dan/du-an update --version 1.0.1
+forgerust --project-root /duong/dan/du-an rollback
+forgerust --project-root /duong/dan/du-an rollback --version 1.0.0
+```
+
+Các version trên chỉ minh họa cú pháp; cần có release tương ứng. Rollback chỉ chọn bản cũ
+đã cài. Server đang chạy được restart và kiểm tra readiness/version; server đang dừng giữ
+trạng thái dừng. Journal update gián đoạn được đối soát khi chạy lại update/rollback.
+
+Policy ban đầu chỉ tự update/rollback khi hai release có migration fingerprint giống nhau.
+Release thay schema cần rollout được review riêng; không tự chạy down migration. Dừng worker/MCP
+của installation trước update. Nếu server dự án khác đang dùng chung store, updater từ chối.
+Giữ backup database trước rollout production.
+
+## Maintainer: phát hành
+
+Thiết lập GitHub repository variable `FORGERUST_RELEASE_PUBLIC_KEY` chứa public key PEM Ed25519
+và Actions secret `FORGERUST_RELEASE_SIGNING_KEY` chứa private key PEM tương ứng. Private key do
+maintainer quản lý, không commit vào source hoặc artifact. Build CLI/installer nhúng cùng public
+trust anchor; thiếu key thì từ chối cài/update. Chưa có cơ chế xoay trust key tự động.
+
+Version trong Cargo.toml root và installer phải cùng `1.0.0`. Sau khi GitHub CLI đã đăng nhập và các gate nghiệm thu đạt:
+
+```bash
+forgerust release 1.0.0 --dry-run
+forgerust release 1.0.0
+```
+
+Lệnh thật tự stage/commit source thuộc các thư mục đã cho phép với message `Release ForgeRust 1.0.0`,
+rồi push branch hiện tại và annotated tag `v1.0.0` cùng một atomic push. `--dry-run` chỉ liệt kê
+file dự kiến commit và file bị loại, không stage/commit/push. File `.env`, private key `.pem`/`.key`,
+`.forgerust/` và fixture ngoài danh sách không được tự commit; nếu đã stage các file bị loại, lệnh
+từ chối để người dùng unstage. Bộ lọc path không thay thế review secret vô tình viết trong source.
+Nếu push thất bại, commit/tag local được giữ lại; lệnh báo hướng dẫn kiểm tra và push lại, không force.
+Sau push, workflow build/test/sign rồi publish qua environment
+`production-release`. Cấu hình protection/required reviewers của environment trên GitHub nếu cần
+gate thủ công. Release chỉ thành công khi workflow publish thành công.
+
+Installer đầu tiên được tải qua HTTPS từ GitHub; public key nhúng dùng xác minh các binary tải
+tiếp. Người dùng phải lấy installer từ nguồn phát hành tin cậy. Không có telemetry bổ sung;
+GitHub nhận request tải asset, database nhận kết nối cấu hình bởi người cài.
+
+Trạng thái nghiệm thu và giới hạn: [plan-rp.md](plan-rp.md).

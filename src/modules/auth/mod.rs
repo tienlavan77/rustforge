@@ -1,3 +1,6 @@
+//! Authentication routes, token lifecycle and local first-admin bootstrap.
+//! Route xác thực, lifecycle token và bootstrap Admin đầu tiên cục bộ.
+
 pub mod dto;
 pub mod handler;
 pub mod middleware;
@@ -22,3 +25,5 @@ pub fn routes() -> Router<AppState> {
         .route("/api/auth/logout", post(handler::logout))
         .route("/api/auth/logout-all", post(handler::logout_all))
 }
+
+pub(crate) mod bootstrap;

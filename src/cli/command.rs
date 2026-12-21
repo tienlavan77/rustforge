@@ -7,6 +7,10 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "forgerust", version, about = "ForgeRust application CLI")]
 pub struct Cli {
+    /// Select the installation project containing .env.
+    /// Chọn dự án installation chứa .env.
+    #[arg(long, global = true)]
+    pub project_root: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 }
@@ -14,6 +18,38 @@ pub struct Cli {
 /// Supported standalone CLI commands.
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Bootstrap database, project config and the first Admin before starting HTTP.
+    /// Bootstrap database, cấu hình dự án và Admin đầu tiên trước khi mở HTTP.
+    Setup {
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Commit release sources and push the branch/tag to publish through GitHub Actions.
+    /// Commit source release và push branch/tag để phát hành qua GitHub Actions.
+    Release {
+        version: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install a newer signed release and restart a running managed server.
+    /// Cài release có chữ ký mới hơn và restart server được quản lý đang chạy.
+    Update {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Restore a previous authenticated installed release.
+    /// Khôi phục release đã cài trước đó có xác thực.
+    Rollback {
+        #[arg(long)]
+        version: Option<String>,
+    },
+    #[command(hide = true)]
+    DistributionSchema,
+    #[command(hide = true)]
+    DistributionVerifySchema,
+
     /// Open persistent chat or manage session metadata.
     /// Mở chat bền vững hoặc quản lý metadata session.
     Chat {
@@ -129,6 +165,8 @@ pub enum CliCommand {
 /// Các thao tác lifecycle server ForgeRust cục bộ.
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
+    #[command(hide = true)]
+    Launch,
     Start,
     Restart,
     Stop,

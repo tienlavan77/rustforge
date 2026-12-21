@@ -7,7 +7,14 @@ use forgerust::cli::{command, dispatcher};
 /// Mở phiên terminal khi gọi không có subcommand.
 #[tokio::main]
 async fn main() {
-    match command::parse().command {
+    let cli = command::parse();
+    if let Some(root) = cli.project_root {
+        if let Err(error) = std::env::set_current_dir(root) {
+            eprintln!("Cannot select installation project: {error}");
+            std::process::exit(1);
+        }
+    }
+    match cli.command {
         Some(command) => dispatcher::dispatch(command).await,
         None => {
             if let Err(error) =

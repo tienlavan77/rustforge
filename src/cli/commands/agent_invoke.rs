@@ -21,8 +21,7 @@ pub async fn execute(
     if token.trim().is_empty() {
         return Err(format!("Admin token environment variable is empty: {token_env}").into());
     }
-    let base = std::env::var("FORGERUST_SERVER_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:3300".to_string())
+    let base = crate::config::local_server_url()?
         .trim_end_matches('/')
         .to_string();
     let response = reqwest::Client::new()

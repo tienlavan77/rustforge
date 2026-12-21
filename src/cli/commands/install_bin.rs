@@ -60,19 +60,8 @@ pub fn execute(force: bool) -> io::Result<()> {
         install_companion(&companion, &installed_server, force)?;
         println!("Installed: {}", installed_server.display());
     }
-    // Store the repository environment file in the user's ForgeRust config
-    // directory so the installed CLI works from any project directory.
-    if let Some(source_env) = source
-        .ancestors()
-        .map(|path| path.join(".env"))
-        .find(|path| path.is_file())
-    {
-        let config_dir = directory.join("../../.config/forgerust");
-        let config_dir = config_dir.canonicalize().unwrap_or(config_dir);
-        fs::create_dir_all(&config_dir)?;
-        fs::copy(&source_env, config_dir.join(".env"))?;
-        println!("Configuration: {}", config_dir.join(".env").display());
-    }
+    // Configuration belongs to the project and is never copied by binary installation.
+    // Cấu hình thuộc dự án, không được copy khi cài binary.
     if !env::var_os("PATH").is_some_and(|path| {
         env::split_paths(&path).any(|entry| {
             entry == directory
