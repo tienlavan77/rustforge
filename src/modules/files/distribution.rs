@@ -139,6 +139,24 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 impl FileService {
+    /// Read one allowlisted release source file under the canonical project root.
+    /// Đọc một file source release trong danh sách cho phép dưới project root canonical.
+    pub(crate) fn read_release_source(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
+        let path = release_source_path(root, relative)?;
+        fs::read(path)
+    }
+
+    /// Atomically write one allowlisted release source file under the project root.
+    /// Ghi atomic một file source release trong danh sách cho phép dưới project root.
+    pub(crate) fn write_release_source(
+        root: &Path,
+        relative: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = release_source_path(root, relative)?;
+        atomic(&path, bytes, 0o644)
+    }
+
     /// Create dotenv once with private permissions; an existing file is never overwritten.
     /// Tạo dotenv một lần với quyền riêng tư; không ghi đè file đã có.
     pub(crate) fn install_project_env(root: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -158,6 +176,24 @@ impl FileService {
         let _ = fs::remove_file(temp);
         result
     }
+}
+
+/// Resolve only the four manifests that release version synchronization may mutate.
+/// Resolve đúng bốn manifest mà đồng bộ version release được phép thay đổi.
+fn release_source_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
+    let relative = match relative {
+        "Cargo.toml" | "Cargo.lock" | "installer/Cargo.toml" | "installer/Cargo.lock" => relative,
+        _ => return Err(io::Error::other("Release source path is not allowlisted")),
+    };
+    let root = fs::canonicalize(root)?;
+    let path = root.join(relative);
+    if path
+        .parent()
+        .is_none_or(|parent| !parent.starts_with(&root))
+    {
+        return Err(io::Error::other("Release source path escapes project root"));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

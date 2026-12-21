@@ -1,7 +1,12 @@
 //! Maintainer release command delegates builds and publishing to GitHub Actions.
 //! Lệnh release maintainer giao build và publish cho GitHub Actions.
 use super::{REPOSITORY, Result};
-use std::{collections::BTreeSet, process::Command};
+use crate::modules::files::service::FileService;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// Limit automatic commits to source/distribution paths, excluding credentials and runtime data.
 /// Giới hạn auto commit ở source/distribution, loại credential và dữ liệu runtime.
@@ -84,6 +89,90 @@ fn release_remote(remote: &str) -> Result<bool> {
         && config.lines().any(|l| l == "user git"))
 }
 
+/// Synchronize the release version across manifests and lock package records.
+/// Đồng bộ version phát hành giữa manifest và record package trong lock file.
+///
+/// Only the package version fields are changed; dependency versions and user configuration
+/// remain untouched so a release command cannot silently rewrite the dependency graph.
+/// Chỉ thay trường version của package; version dependency và cấu hình người dùng được giữ nguyên.
+fn sync_release_versions(root: &Path, value: &str, write: bool) -> Result<Vec<PathBuf>> {
+    let files = [
+        root.join("Cargo.toml"),
+        root.join("installer/Cargo.toml"),
+        root.join("Cargo.lock"),
+        root.join("installer/Cargo.lock"),
+    ];
+    let mut changed = Vec::new();
+    for path in files {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "Release source path is outside project root")?
+            .to_str()
+            .ok_or("Release source path is not UTF-8")?;
+        let original = String::from_utf8(FileService::read_release_source(root, relative)?)?;
+        let updated = if path.ends_with("Cargo.toml") {
+            sync_manifest_version(&original, value)?
+        } else {
+            sync_lock_package_version(
+                &original,
+                value,
+                if path.ends_with("installer/Cargo.lock") {
+                    "forgerust-installer"
+                } else {
+                    "forgerust"
+                },
+            )?
+        };
+        if updated != original {
+            if write {
+                FileService::write_release_source(root, relative, updated.as_bytes())?;
+            }
+            changed.push(path);
+        }
+    }
+    Ok(changed)
+}
+
+/// Replace only the root package version before the manifest dependency sections.
+/// Chỉ thay version package gốc trước các section dependency trong manifest.
+fn sync_manifest_version(contents: &str, value: &str) -> Result<String> {
+    let boundary = contents.find("\n[dependencies").unwrap_or(contents.len());
+    let head = &contents[..boundary];
+    let marker = "version = \"";
+    let start = head
+        .find(marker)
+        .ok_or("Cargo manifest has no package version")?;
+    let value_start = start + marker.len();
+    let end = head[value_start..]
+        .find('"')
+        .map(|offset| value_start + offset)
+        .ok_or("Cargo manifest has an invalid package version")?;
+    let mut updated = contents.to_owned();
+    updated.replace_range(value_start..end, value);
+    Ok(updated)
+}
+
+/// Replace the version in one named package block of a Cargo lock file.
+/// Thay version trong đúng block package của Cargo lock file.
+fn sync_lock_package_version(contents: &str, value: &str, package: &str) -> Result<String> {
+    let marker = format!("name = \"{package}\"");
+    let package_start = contents
+        .find(&marker)
+        .ok_or_else(|| format!("Cargo.lock has no {package} package"))?;
+    let version_marker = "version = \"";
+    let version_start = contents[package_start..]
+        .find(version_marker)
+        .map(|offset| package_start + offset + version_marker.len())
+        .ok_or_else(|| format!("Cargo.lock has no version for {package}"))?;
+    let end = contents[version_start..]
+        .find('"')
+        .map(|offset| version_start + offset)
+        .ok_or_else(|| format!("Cargo.lock has an invalid version for {package}"))?;
+    let mut updated = contents.to_owned();
+    updated.replace_range(version_start..end, value);
+    Ok(updated)
+}
+
 /// Commit scoped sources and atomically push the branch and immutable release tag.
 /// Commit source đúng phạm vi và push nguyên tử branch cùng tag release bất biến.
 pub(crate) fn release(value: &str, dry_run: bool) -> Result<()> {
@@ -97,8 +186,10 @@ pub(crate) fn release(value: &str, dry_run: bool) -> Result<()> {
     {
         return Err("Run release at the Git repository root".into());
     }
-    if value != env!("CARGO_PKG_VERSION") {
-        return Err("Release version must match this CLI build and Cargo.toml".into());
+    let root = std::env::current_dir()?;
+    let synchronized = sync_release_versions(&root, value, !dry_run)?;
+    for path in synchronized {
+        println!("Release version synchronized: {}", path.display());
     }
     // Let Cargo parse its own manifest dialect, including multiline inline tables.
     // Để Cargo parse đúng dialect manifest, gồm inline table nhiều dòng.
@@ -115,7 +206,7 @@ pub(crate) fn release(value: &str, dry_run: bool) -> Result<()> {
         return Err("Cargo cannot read release manifest".into());
     }
     let parsed: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
-    let manifest = std::env::current_dir()?.join("Cargo.toml");
+    let manifest = root.join("Cargo.toml");
     let package = parsed["packages"]
         .as_array()
         .and_then(|packages| {
@@ -124,7 +215,7 @@ pub(crate) fn release(value: &str, dry_run: bool) -> Result<()> {
                 .find(|p| p["manifest_path"].as_str() == manifest.to_str())
         })
         .ok_or("Release manifest is not a Cargo package")?;
-    if package["version"].as_str() != Some(value) {
+    if !dry_run && package["version"].as_str() != Some(value) {
         return Err("Cargo version does not match release".into());
     }
     let branch_output = Command::new("git")
