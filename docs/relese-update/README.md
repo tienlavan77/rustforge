@@ -1,4 +1,4 @@
-# ForgeRust 1.0.0 — installer và vận hành release
+# ForgeRust production — cài đặt và vận hành release
 
 Installer viết bằng Rust, build độc lập trong `installer/`. Máy cài không cần Cargo/Python;
 target đầu tiên là Linux x86_64 GNU, cần OpenSSL 3, MariaDB có sẵn và kết nối HTTPS tới GitHub.
@@ -6,19 +6,44 @@ Script Python trong `scripts/distribution/` chỉ dùng đóng gói trên CI.
 
 ## Cài lần đầu
 
-Sau khi release thật đã publish, tải `forgerust-installer-linux-x86_64` từ
-<https://github.com/tienlavan77/rustforge/releases/tag/v1.0.0> qua HTTPS, rồi chạy:
+Sau khi release đã được publish, tải `forgerust-installer-linux-x86_64` từ trang
+GitHub Releases của dự án qua HTTPS. Ví dụ với bản production `v1.0.0`:
 
 ```bash
 chmod +x ./forgerust-installer-linux-x86_64
-./forgerust-installer-linux-x86_64 --project-root /duong/dan/du-an --version 1.0.0
+./forgerust-installer-linux-x86_64 \
+  --project-root /duong/dan/du-an \
+  --version 1.0.0
 ```
 
 Installer tải binary/manifest/chữ ký, xác minh trước khi thực thi và mở wizard tương tác.
-Wizard hỏi database, Admin, host/port; mặc định `127.0.0.1:3300`. Managed setup hiện hỗ trợ
+Wizard hỏi đầy đủ cấu hình server và MariaDB; mặc định server là `127.0.0.1:3300`, database
+là `127.0.0.1:3306`, database name là `forgerust`, database user là `forgerust`, và TLS là
+`required`.
+
+Các thông tin MariaDB được hỏi gồm:
+
+- database host và database port;
+- database name;
+- database runtime username;
+- database runtime password;
+- TLS mode (`required`, `verify_ca`, `verify_identity` hoặc `disabled`).
+
+Installer cũng hỏi có tạo database và database user mới hay không. Nếu chọn `yes`, wizard hỏi
+thêm **database provisioning username** (thường là `root`), provisioning password và host của
+tài khoản runtime. Provisioning password chỉ dùng cho kết nối tạo database/user và không được
+lưu vào `.env` hay installation state.
+
+Sau đó wizard hỏi username, email và password của Admin đầu tiên; password Admin phải nhập lại
+để xác nhận và được hash Argon2id trước khi lưu. Managed setup hiện hỗ trợ
 localhost, IP loopback và wildcard `0.0.0.0`/`::`; chưa hỗ trợ bind riêng một IP LAN.
 Password được che bằng `*`. JWT secret tự sinh. File `.env` nằm tại root dự án, quyền `0600`.
 Không ghi đè `.env` hoặc reset password Admin khi chạy lại.
+
+`--project-root` là thư mục cài đặt của dự án. Nếu chạy installer ngay trong root dự án,
+vẫn nên truyền tham số này để tránh chọn nhầm project. Installer không thu thập telemetry;
+nó chỉ tải artifact release, kết nối tới MariaDB theo thông tin bạn nhập và ghi cấu hình vào
+`.env` của project.
 
 Nếu đã cài binary nhưng setup gián đoạn, chạy từ project root:
 
@@ -49,6 +74,30 @@ Release thay schema cần rollout được review riêng; không tự chạy dow
 của installation trước update. Nếu server dự án khác đang dùng chung store, updater từ chối.
 Giữ backup database trước rollout production.
 
+## Lệnh CLI thường dùng
+
+```bash
+forgerust version
+forgerust status
+forgerust start       # khởi động và theo dõi log qua các lần restart
+forgerust restart
+forgerust stop
+forgerust migrate
+forgerust chat
+```
+
+Nếu setup bị gián đoạn, chạy lại wizard; cấu hình đã nhập được giữ lại:
+
+```bash
+forgerust --project-root /duong/dan/du-an setup
+```
+
+Muốn tạo cấu hình nhưng chưa mở HTTP server:
+
+```bash
+forgerust --project-root /duong/dan/du-an setup --no-start
+```
+
 ## Maintainer: phát hành
 
 Thiết lập GitHub repository variable `FORGERUST_RELEASE_PUBLIC_KEY` chứa public key PEM Ed25519
@@ -56,15 +105,17 @@ và Actions secret `FORGERUST_RELEASE_SIGNING_KEY` chứa private key PEM tươn
 maintainer quản lý, không commit vào source hoặc artifact. Build CLI/installer nhúng cùng public
 trust anchor; thiếu key thì từ chối cài/update. Chưa có cơ chế xoay trust key tự động.
 
-Version trong Cargo.toml root và installer phải cùng `1.0.0`. Sau khi GitHub CLI đã đăng nhập và các gate nghiệm thu đạt:
+Version trong `Cargo.toml` root và `installer/Cargo.toml` phải giống nhau và khớp version phát hành.
+Với source hiện tại, version là `1.0.1`; chỉ chạy lệnh thật sau khi release `v1.0.1` đã được
+kiểm thử và được phép publish. Ví dụ:
 
 ```bash
-forgerust release 1.0.0 --dry-run
-forgerust release 1.0.0
+forgerust release 1.0.1 --dry-run
+forgerust release 1.0.1
 ```
 
-Lệnh thật tự stage/commit source thuộc các thư mục đã cho phép với message `Release ForgeRust 1.0.0`,
-rồi push branch hiện tại và annotated tag `v1.0.0` cùng một atomic push. `--dry-run` chỉ liệt kê
+Lệnh thật tự stage/commit source thuộc các thư mục đã cho phép với message `Release ForgeRust 1.0.1`,
+rồi push branch hiện tại và annotated tag `v1.0.1` cùng một atomic push. `--dry-run` chỉ liệt kê
 file dự kiến commit và file bị loại, không stage/commit/push. File `.env`, private key `.pem`/`.key`,
 `.forgerust/` và fixture ngoài danh sách không được tự commit; nếu đã stage các file bị loại, lệnh
 từ chối để người dùng unstage. Bộ lọc path không thay thế review secret vô tình viết trong source.

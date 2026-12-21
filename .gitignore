@@ -14,5 +14,10 @@
 /dist/
 /scripts/distribution/__pycache__/
 
+# Downloaded/local release artifacts; published releases live on GitHub, not in Git history.
+/forgerust-installer-linux-x86_64
+/manifest.json
+/manifest.sig
+
 # Python terminal acceptance fixtures
 /tests/support/__pycache__/
